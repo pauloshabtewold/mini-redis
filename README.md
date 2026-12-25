@@ -246,11 +246,11 @@ unauthenticated, like everything else here, so a follower port belongs on loopba
 trusted network. There is no chained replication: `PSYNC` to a follower is refused.
 
 **A leader crash loses two kinds of acknowledged write.** Replication is asynchronous, so
-the first is the acknowledged writes still in follower buffers or in flight when it died:
+the first is the acknowledged writes still in the leader's follower buffers or in flight when it died:
 a follower they had not reached never gets them. The second is larger. With no failover the
 leader is restarted and loads its last snapshot, written every `--snapshot-interval` (60 s
 by default), and every follower then full-resyncs to that restarted state. So the writes
-since its last snapshot are lost on the followers too, although they held them, and a leader
+since the leader's last snapshot are lost on the followers too, although they held them, and a leader
 restarted with no snapshot empties every follower. A clean `SIGTERM` stop saves first, so
 the second loss is a crash loss.
 
@@ -340,11 +340,13 @@ write, so both followers had sent an acknowledgement by then:
 `INFO replication` uses Redis's field names, so `redis-cli` and `redis-py` read it as they
 read a real server's. On the leader, `master_repl_offset` counts every byte of the stream
 and each `slaveN` line is one follower: `offset` is the last offset it acknowledged, so
-the difference is how many bytes behind it is, and `lag` is seconds since that
-acknowledgement. `state` reads `send_bulk` until the follower holds the whole snapshot and
-has acknowledged past it, and `online` after. In the transcript `slave0` had applied the
-latest write, as its own `slave_repl_offset` shows, and not yet acknowledged it. Read
-within a second of the followers linking, before either had acknowledged at all, the same
+the difference is how many stream bytes it has not yet acknowledged, the leader's `PING`s
+included. A follower acknowledges once a second, so that count can be up to a second stale,
+and `lag` is seconds since that acknowledgement. `state` reads `send_bulk` until the follower holds the whole snapshot and
+has acknowledged past it, and `online` after. In the transcript `slave0` had applied all 59 bytes,
+as its own `slave_repl_offset` shows, but its last acknowledgement named 45: the 14 bytes
+between are the leader's once-a-second `PING`, not a write. Read within a second of the
+followers linking, before either had acknowledged past the snapshot, the same
 two lines said `state=send_bulk,offset=0` (`info-capture-20261225T103017Z`). On a follower,
 `master_link_status` is `up` while the stream is flowing and `slave_repl_offset` is how far
 into it this follower has applied.

@@ -308,6 +308,13 @@ what the kernel refused rather than what was queued an instant ago. Every place 
 stream bytes flushes each follower right away, which is what bounds a dead peer that never
 turns writable. A follower that stops sending `ACK`s is dropped after ten seconds.
 
+**Every follower failure ends the same way.** From a refused connection to a corrupt snapshot,
+the follower keeps its data, serves it read-only, waits and tries again. The wait doubles from
+0.1 s to a 2 s cap and resets after a completed sync, and the leader's name is resolved again on
+every attempt, so a follower can start before its leader. The first failure of an outage is
+logged as a warning and the rest at debug, with a count every hundred, so a long outage is not
+a flood. On the leader, a follower that dies mid-snapshot is dropped alone.
+
 **The sync blocks.** `PSYNC` encodes the keyspace on the loop, the same encode a save runs,
 so nothing is written between the snapshot and the first stream byte and the stream starts
 exactly where the snapshot ends. `fork()` and an in-process copy taken across ticks were

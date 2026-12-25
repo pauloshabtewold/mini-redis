@@ -114,7 +114,7 @@ reason and counts toward the run count.
 ### The live replication proof
 
 A host fact of one run, not a figure to compare: `scripts/replication-live-run.sh` on Docker in
-a colima VM on an 8 GB Mac, where the containers reach the host through the VM's port proxy. The
+a colima VM on an 8 GB Mac, where the host reaches the containers through the VM's port proxy. The
 write numbers and the time follower2's link came up are what that run recorded, and the total
 time is mostly the pacing the script puts on every write after follower2 restarts; the pass
 condition is the three equal digests, the has-TTL count of 5000 on each, and equal `DBSIZE`.
