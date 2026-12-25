@@ -71,6 +71,62 @@ Two host facts decide the memory figure: peak resident size is reported in bytes
 kibibytes on Linux, and the payload size must come out exactly as published or the fixture is not
 the same fixture.
 
+### The replication delay
+
+A band of percentiles over one run's stated sample count, taken with
+`scripts/replication_bench.py --out DIR` on loopback, leader and follower as separate processes
+on the same host. Each sample is the time from the leader's `+OK` for a `SET` of a key no
+earlier sample used to the first `GET` on the follower that returns it, read by sending `GET`s
+back to back with no pause, so the figure includes one `GET` round trip and cannot fall below
+it. The floor published beside it is that round trip alone: the same follower connection, right
+after, timing `GET`s of a key it already holds, with nothing subtracted from either. The median
+and p99 are nearest-rank, so each is a sample the run actually took. The load average before and
+after the run is kept with the captures and moves this figure, and so does anything else on the
+machine, since the leader, the follower and the client share its cores; the platform matters
+too, because the loopback round trip is most of what is measured.
+
+### The catch-up after a follower restart
+
+A band of one run per keyspace size, taken by `scripts/replication_bench.py` in the same run as
+the delay. The leader is loaded with the stated number of keys, the follower is killed with
+`SIGKILL`, the leader's `master_repl_offset` is read once, and the clock runs from just before
+the follower is relaunched until an `INFO` poll reads its `slave_repl_offset` at or past that
+offset. That holds the process's own startup, the full sync's snapshot encode on the leader, the
+transfer, the decode and the install. The two legs either side of the first poll that reads the
+link up are kept beside it, and the first is most of the figure, because a follower reports its
+link up only once the snapshot is installed. The bench polls every 5 ms, which is the resolution
+of every leg. The keyspace size, the load average kept with the captures and the host's process
+start time decide it, and one run is an observation, not a band a re-take must land in.
+
+### The leader's throughput with followers
+
+A band of the stated runs per follower count, taken by `scripts/replication_bench.py` with
+`redis-benchmark 7.2.7 -n 100000 -c 50 -t set,get --csv` at `-P 1` and `-P 16`, against the
+leader with 0, 1 and 2 followers attached, the counts in alternating order (0, 1, 2, then 2, 1,
+0) so a slow stretch of the machine lands on every count. Each cell is the lowest and the highest
+rate `redis-benchmark` printed across those runs, unformatted. The benchmark's own output moves
+by about a fifth between runs, as the benchmark tables above say, so a re-take agrees if it lands
+in the band or near it. Every follower runs on the same host, so the figure with followers
+includes the cost of running them, not only the cost the leader pays to feed them. The load
+average before and after each run is in the captures, and a failed run stays in them with its
+reason and counts toward the run count.
+
+### The live replication proof
+
+A host fact of one run, not a figure to compare: `scripts/replication-live-run.sh` on Docker in
+a colima VM on an 8 GB Mac, where the containers reach the host through the VM's port proxy. The
+write numbers and the time follower2's link came up are what that run recorded, and the total
+time is mostly the pacing the script puts on every write after follower2 restarts; the pass
+condition is the three equal digests, the has-TTL count of 5000 on each, and equal `DBSIZE`.
+The first cold-cache live run failed at the image build, before any write; `0eb0160` builds the
+image once before `compose up`, and the published run is the cold-cache run after that fix.
+
+The replication captures, every raw sample, every `redis-benchmark` output, the `INFO`
+transcripts and the live run's transcript, are kept with the project's working records outside
+the repository, like the working log above, and the README names each by its directory. The
+bench writes them to the directory its `--out` names, with the host, the interpreter, each
+figure's definition, the load average before and after each run and the run counts beside them.
+
 ### The container's startup window
 
 A band of medians over fresh container starts at a stated load average, measured from the
