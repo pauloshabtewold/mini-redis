@@ -1128,11 +1128,13 @@ class Server:
                 intercepted = self._intercept_replication(conn, argv)
                 if intercepted is _STOP_BATCH:
                     return
+                # an arm of the chain and not a continue, so an intercepted reply reaches the size check below
+                # too: pipelined PSYNC refusals queued 378,000 bytes past a 100-byte limit
                 if intercepted:
-                    continue
+                    pass
                 # inside the per-command loop, like --write-buffer-limit: one recv carries a batch, so a
                 # per-event check would charge thousands of pipelined commands one unit
-                if not self._rate_limit_permits(conn):
+                elif not self._rate_limit_permits(conn):
                     # queued and fallen THROUGH to the size check, never continued past it: a refused flood is
                     # bytes too, and with a continue the peak went 283,953 past a 100-byte limit
                     conn.queue(resp.encode_error(_RATE_LIMITED))
@@ -1187,9 +1189,17 @@ class Server:
         if name == b"PSYNC":
             if self._followers.full:
                 # refused before the encode, so a refusal costs no snapshot; the connection stays a client
-                # and nothing streams to it, so a command pipelined behind the error is answered as usual
-                logger.warning("refusing follower %s: %d followers already attached",
-                               conn.addr, replication.MAX_FOLLOWERS)
+                # and nothing streams to it, so a command pipelined behind the error is answered as usual.
+                # counted like a connection refusal: any client may send PSYNC, thousands to one recv
+                self._log_capacity_refusal(
+                    first="refusing follower %s: %d followers already attached; further refusals are "
+                          "logged at DEBUG, with a count every %d, until none has come for %d seconds"
+                          % (conn.addr, replication.MAX_FOLLOWERS, REFUSALS_PER_LINE,
+                             REFUSAL_EPISODE_GAP_SECONDS),
+                    repeat="%d refused so far, the most recent a PSYNC with %d followers already attached"
+                           % (self._cap_refusals + 1, replication.MAX_FOLLOWERS),
+                    quiet="refusing follower %s: %d followers already attached"
+                          % (conn.addr, replication.MAX_FOLLOWERS))
                 conn.queue(resp.encode_error(_MAX_FOLLOWERS_REACHED % replication.MAX_FOLLOWERS))
                 return True
             self._attach_follower(conn)
