@@ -1,4 +1,4 @@
-"""Leader-follower replication: the leader's side of the link.
+"""Leader-follower replication: the leader's FollowerSet and the follower's LeaderLink.
 
 A follower connects, sends `REPLCONF listening-port <port>` and `PSYNC ? -1`, and the
 leader answers `+FULLRESYNC <replid> <offset>`, then `$<len>\\r\\n` and a snapshot in the
@@ -16,15 +16,29 @@ That reaches the leader's result only because the full sync gives the follower t
 leader's exact state at the sync offset and the stream is applied in order on one
 thread, so a follower answering one of them with an error has already diverged.
 
-This module imports connection, persistence and resp and never server: the server owns
-the sockets' lifecycle and calls in here for what to send and what to report.
+A follower is a server started with `--replicaof HOST:PORT`. Its LeaderLink installs the
+decoded snapshot as the server's store and applies the stream through the same dispatcher
+clients use, with local expiry switched off; clients read what it holds and are refused
+writes. When the link fails the follower keeps what it has, serves it read-only, and
+reconnects with a capped backoff to full-resync.
+
+This module imports connection, persistence, resp and store and never server: the server
+owns the sockets' lifecycle and calls in here for what to send and what to report.
 """
 
+import enum
+import errno
+import logging
+import os
 import secrets
+import socket
+import time
+from collections.abc import Callable
 
 import persistence
 import resp
 from connection import Connection, ReplicationState, Role
+from store import ExpiryMode
 
 # module constants and not flags: no deployment needs to tune them, and a test can monkeypatch
 # a constant where a flag would add a pinned count, a coverage case and a README row
@@ -32,6 +46,15 @@ ACK_INTERVAL_SECONDS = 1
 HEARTBEAT_INTERVAL_SECONDS = 1
 # ten heartbeats per timeout, so a loaded loop that misses a few is not mistaken for a dead peer
 LINK_TIMEOUT_SECONDS = 10
+# doubling from the first to the cap, reset by a completed sync: the 2 s cap keeps catch-up after a
+# leader restart short and measurable, and the first connect after startup does not wait at all
+RECONNECT_BACKOFF_FIRST_SECONDS = 0.1
+RECONNECT_BACKOFF_MAX_SECONDS = 2.0
+# the bound server.py's FAILURE_REPEATS_PER_LINE sets on a periodic task, kept here because this module
+# does not import server: a leader that stays down writes one line and then one per this many failures
+LINK_FAILURES_PER_LINE = 100
+
+logger = logging.getLogger(__name__)
 
 # what INFO reports for the replication id when there is no server to ask: forty zeros is
 # what Redis prints for an id that has never been set
@@ -212,3 +235,305 @@ def _non_negative_int(field: bytes) -> int | None:
     if not field or not field.isdigit() or len(field) > 19:
         return None
     return int(field)
+
+
+class LinkState(enum.StrEnum):
+    """Where a follower's link to its leader stands; only STREAM is `master_link_status:up`."""
+
+    DOWN = "down"
+    CONNECTING = "connecting"
+    HANDSHAKE = "handshake"
+    TRANSFER = "transfer"
+    STREAM = "stream"
+
+
+class LeaderLink:
+    """A follower's one outbound connection to its leader, and its reconnect schedule.
+
+    Not a tracked connection: it is registered with the event loop and kept out of the
+    server's connection set, because the connection cap, the stalled-command sweep and the
+    shutdown drain all walk that set and this is not a client. The server routes its events
+    here by Role.LEADER_LINK and runs `tick` from its periodic path.
+
+    Every failure ends in `link_lost`, which keeps the installed data and schedules a full
+    resync after a backoff: the follower serves what it last synced, read-only, until the
+    next sync replaces it.
+    """
+
+    def __init__(
+        self,
+        host: str,
+        port: int,
+        loop,
+        install_store: Callable[[object], None],
+        apply_command: Callable[[list[bytes], int], None],
+    ) -> None:
+        self.host = host
+        self.port = port
+        # the server's EventLoop, passed in rather than imported, so this module never imports server
+        self._loop = loop
+        self._install_store = install_store
+        self._apply_command = apply_command
+        self._own_port = 0
+        self.state = LinkState.DOWN
+        self._sock: socket.socket | None = None
+        self._conn: Connection | None = None
+        self.replid = NO_REPLID
+        self.offset = 0
+        self._payload_length: int | None = None
+        # the +OK REPLCONF listening-port earns comes ahead of +FULLRESYNC, and only once
+        self._awaiting_ok = False
+        self._last_io_at: float | None = None
+        self._next_ack_at = 0.0
+        self._backoff = RECONNECT_BACKOFF_FIRST_SECONDS
+        # None until start(), and again after close(): with no deadline, tick never reconnects
+        self._next_attempt_at: float | None = None
+        # failures since the last completed sync: the first of an episode is a WARNING, the rest DEBUG
+        self._failures = 0
+        self._sync_started_at = 0.0
+
+    @property
+    def is_up(self) -> bool:
+        return self.state is LinkState.STREAM
+
+    def start(self, own_port: int, now: float) -> None:
+        # the first connect is immediate; only a failure waits for the backoff
+        self._own_port = own_port
+        self.connect(now)
+
+    def connect(self, now: float) -> None:
+        # the next attempt is scheduled before anything can raise, so a raise leaves the link DOWN and
+        # retried after the backoff rather than never
+        self._next_attempt_at = now + self._backoff
+        try:
+            addresses = socket.getaddrinfo(self.host, self.port, socket.AF_INET, socket.SOCK_STREAM)
+        except socket.gaierror as exc:
+            # an OSError subclass caught on its own: a name that does not resolve yet is the leader's
+            # container not being up, a routine link failure and not a fault in this server
+            self.link_lost(now, "cannot resolve %s: %s" % (self.host, exc))
+            return
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            sock.setblocking(False)
+            error = sock.connect_ex(addresses[0][4])
+            if error not in (0, errno.EINPROGRESS):
+                sock.close()
+                self.link_lost(now, "connect failed: %s" % os.strerror(error))
+                return
+            conn = Connection(sock, (self.host, self.port), role=Role.LEADER_LINK)
+            self._loop.register(conn)
+            try:
+                # writable is how a non-blocking connect reports that it finished, either way
+                self._loop.set_write_interest(conn, True)
+            except BaseException:
+                self._loop.unregister(conn)
+                raise
+        except BaseException:
+            # every other failure here is this server's own (socket() EMFILE, the selector), so the
+            # socket goes back and the raise goes on to the caller's _guard_task to be logged as ERROR
+            sock.close()
+            raise
+        self._sock = sock
+        self._conn = conn
+        self._last_io_at = now
+        self.state = LinkState.CONNECTING
+
+    def on_writable(self, conn: Connection) -> None:
+        now = time.monotonic()
+        if self.state is LinkState.CONNECTING:
+            error = self._sock.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR)
+            if error:
+                self.link_lost(now, "connect failed: %s" % os.strerror(error))
+                return
+            self.state = LinkState.HANDSHAKE
+            self._awaiting_ok = True
+            conn.queue(_command(b"REPLCONF", b"listening-port", b"%d" % self._own_port)
+                       + _command(b"PSYNC", b"?", b"-1"))
+        self._flush(now)
+
+    def on_readable(self, conn: Connection) -> None:
+        now = time.monotonic()
+        before = len(conn.read_buffer)
+        if not conn.receive():
+            self.link_lost(now, "the leader closed the connection")
+            return
+        if len(conn.read_buffer) > before:
+            self._last_io_at = now
+        self._consume(now)
+
+    def _consume(self, now: float) -> None:
+        # one state at a time until the buffer holds nothing the current state can use
+        while self._conn is not None:
+            if self.state is LinkState.HANDSHAKE:
+                if not self._take_handshake_line(now):
+                    return
+            elif self.state is LinkState.TRANSFER:
+                if not self._take_snapshot(now):
+                    return
+            elif self.state is LinkState.STREAM:
+                self._take_stream()
+                return
+            else:
+                return
+
+    def _take_line(self) -> bytes | None:
+        buffer = self._conn.read_buffer
+        end = buffer.find(b"\r\n")
+        if end < 0:
+            return None
+        line = bytes(buffer[:end])
+        del buffer[:end + 2]
+        return line
+
+    def _take_handshake_line(self, now: float) -> bool:
+        line = self._take_line()
+        if line is None:
+            return False
+        if line == b"+OK" and self._awaiting_ok:
+            # the answer to REPLCONF listening-port
+            self._awaiting_ok = False
+            return True
+        fields = line.split(b" ")
+        if len(fields) == 3 and fields[0] == b"+FULLRESYNC" and fields[2].isdigit():
+            self.replid = fields[1]
+            self.offset = int(fields[2])
+            self._payload_length = None
+            self._sync_started_at = now
+            self.state = LinkState.TRANSFER
+            return True
+        # the leader's own words, cut short: an -ERR here is a chained follower or a refusal
+        self.link_lost(now, "unexpected handshake reply %r" % (line[:200],))
+        return False
+
+    def _take_snapshot(self, now: float) -> bool:
+        if self._payload_length is None:
+            line = self._take_line()
+            if line is None:
+                return False
+            if not (line[:1] == b"$" and line[1:].isdigit()):
+                self.link_lost(now, "expected the snapshot length, got %r" % (line[:200],))
+                return False
+            self._payload_length = int(line[1:])
+        buffer = self._conn.read_buffer
+        if len(buffer) < self._payload_length:
+            return False
+        # exactly the declared length and no trailing CRLF, so whatever follows is the stream
+        payload = bytes(buffer[:self._payload_length])
+        del buffer[:self._payload_length]
+        try:
+            store = persistence.decode(payload)
+        except persistence.SnapshotError as exc:
+            # nothing installed: the follower keeps serving what it held, and resyncs after the backoff
+            self.link_lost(now, "the snapshot was refused: %s" % exc)
+            return False
+        store.expiry_mode = ExpiryMode.HIDE
+        self._install_store(store)
+        self.state = LinkState.STREAM
+        # a completed sync ends the down episode, so the next failure is reported in full again
+        self._failures = 0
+        self._backoff = RECONNECT_BACKOFF_FIRST_SECONDS
+        self._next_ack_at = now
+        # the readiness line the live run and the catch-up measurement wait for
+        logger.info(
+            "synced with leader %s:%d: %d keys, %d snapshot bytes in %.3f seconds",
+            self.host, self.port, store.live_count(), len(payload), now - self._sync_started_at)
+        return True
+
+    def _take_stream(self) -> None:
+        conn = self._conn
+        held_before = len(conn.read_buffer) + conn.consumed_for_incomplete_command
+        try:
+            # no size caps: the leader's stream is trusted, and every value in it already passed the
+            # leader's own --max-value-size
+            batch = conn.take_commands()
+        except resp.ProtocolError as exc:
+            self.link_lost(time.monotonic(), "the stream did not parse: %r" % (exc.message,))
+            return
+        held_after = len(conn.read_buffer) + conn.consumed_for_incomplete_command
+        start = self.offset
+        # the offset advances by the bytes the parse consumed, so it counts exactly what the leader
+        # counted; each command's own position, for the warning that names it, is its encoded length
+        self.offset += held_before - held_after
+        position = start
+        for argv in batch:
+            position += len(_command(*argv))
+            self._apply_command(argv, position)
+
+    def tick(self, now: float) -> None:
+        if self.state is LinkState.DOWN:
+            if self._next_attempt_at is not None and now >= self._next_attempt_at:
+                self.connect(now)
+            return
+        if self._last_io_at is not None and now - self._last_io_at > LINK_TIMEOUT_SECONDS:
+            # the leader writes PING every second, so this long with no byte is a dead leader or link
+            self.link_lost(now, "no data from the leader for more than %d seconds" % LINK_TIMEOUT_SECONDS)
+            return
+        if self.state in (LinkState.TRANSFER, LinkState.STREAM) and now >= self._next_ack_at:
+            # in TRANSFER too, so a snapshot that takes longer than the leader's timeout to arrive
+            # does not get this follower dropped for silence
+            self._next_ack_at = now + ACK_INTERVAL_SECONDS
+            self._conn.queue(_command(b"REPLCONF", b"ACK", b"%d" % self.offset))
+            self._flush(now)
+
+    def _flush(self, now: float) -> None:
+        conn = self._conn
+        if not conn.flush():
+            self.link_lost(now, "could not write to the leader")
+            return
+        self._loop.set_write_interest(conn, bool(conn.write_buffer))
+
+    def _drop_connection(self) -> None:
+        conn, self._conn, self._sock = self._conn, None, None
+        if conn is None:
+            return
+        try:
+            self._loop.unregister(conn)
+        finally:
+            conn.close()
+
+    def link_lost(self, now: float, reason: str) -> None:
+        self._drop_connection()
+        self.state = LinkState.DOWN
+        self._payload_length = None
+        self._last_io_at = None
+        self._next_attempt_at = now + self._backoff
+        delay = self._backoff
+        self._backoff = min(self._backoff * 2, RECONNECT_BACKOFF_MAX_SECONDS)
+        self._failures += 1
+        if self._failures == 1:
+            logger.warning(
+                "link to leader %s:%d is down: %s; serving the last synced data read-only and "
+                "reconnecting in %.1f seconds, then with backoff up to %.1f; further failures are "
+                "logged at DEBUG, with a count every %d, until a sync completes",
+                self.host, self.port, reason, delay, RECONNECT_BACKOFF_MAX_SECONDS,
+                LINK_FAILURES_PER_LINE)
+        elif self._failures % LINK_FAILURES_PER_LINE == 0:
+            logger.warning("link to leader %s:%d has failed %d times in a row; the latest: %s",
+                           self.host, self.port, self._failures, reason)
+        else:
+            logger.debug("link to leader %s:%d is still down: %s", self.host, self.port, reason)
+
+    def close(self) -> None:
+        # for shutdown: no reconnect is scheduled, so a tick after this does nothing
+        self._drop_connection()
+        self.state = LinkState.DOWN
+        self._next_attempt_at = None
+
+    def info_lines(self, now: float) -> list[bytes]:
+        # Redis's follower fields, in Redis's order; last_io is -1 while no link is open, as there
+        last_io = -1 if self._last_io_at is None else int(now - self._last_io_at)
+        return [
+            b"master_host:" + self.host.encode("ascii", "replace"),
+            b"master_port:%d" % self.port,
+            b"master_link_status:" + (b"up" if self.is_up else b"down"),
+            b"master_last_io_seconds_ago:%d" % last_io,
+            b"master_sync_in_progress:%d" % (self.state is LinkState.TRANSFER),
+            b"slave_repl_offset:%d" % self.offset,
+            b"connected_slaves:0",
+            b"master_replid:" + self.replid,
+            b"master_repl_offset:%d" % self.offset,
+        ]
+
+
+def _command(*argv: bytes) -> bytes:
+    return encode_stream([list(argv)])

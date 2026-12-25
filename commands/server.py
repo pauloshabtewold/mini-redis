@@ -19,6 +19,9 @@ _NO_SERVER_REPLICATION = [
     b"role:" + REPLICATION_ROLE, b"connected_slaves:0",
     b"master_replid:" + NO_REPLID, b"master_repl_offset:0",
 ]
+# HELLO's vocabulary differs from INFO's for the same fact: Redis answers `replica` there and
+# `slave` in INFO, and a client library reads each from its own place
+_HELLO_ROLE = {b"slave": b"replica"}
 
 
 @command(b"PING", arity=-1, kind=Kind.OTHER)
@@ -71,7 +74,8 @@ def _hello_role(conn) -> bytes:
     # the same two-level guard INFO uses: no connection, or one no server accepted, is a leader's
     if conn is None or conn.server is None:
         return REPLICATION_ROLE
-    return conn.server.replication_role
+    role = conn.server.replication_role
+    return _HELLO_ROLE.get(role, role)
 
 
 @command(b"DBSIZE", arity=1, kind=Kind.OTHER)

@@ -20,7 +20,7 @@ import ratelimit
 import replication
 from connection import BatchProtocolError, Connection, Role, unread_in_kernel
 from event_loop import EventLoop
-from store import Store
+from store import ExpiryMode, Store
 
 # set by main()'s handler, consumed by run() after its own are armed: the parse and the snapshot
 # load run first, and PID 1 gets no default-disposition SIGTERM. SIGTERM only, so Ctrl-C still aborts a load
@@ -158,6 +158,11 @@ _RATE_LIMITED = b"ERR rate limit exceeded"
 # what _intercept_replication answers for PSYNC: a sentinel and not a third bool, so the loop's one
 # test for it reads as what it means
 _STOP_BATCH = object()
+# Redis's own words for both, so a client library that recognises a replica's refusal recognises it here
+_READONLY = b"READONLY You can't write against a read only replica."
+_NO_CHAINED_REPLICATION = (
+    b"ERR this server is a follower, and chained replication (a follower of a follower) "
+    b"is not supported")
 
 
 # a value that is not an int gets past every check below, because they are all orderings:
@@ -225,6 +230,19 @@ def _check_host(value: str, label: str) -> None:
         raise ValueError(
             "%s cannot be empty; an empty host listens on every interface, and 0.0.0.0 "
             "asks for that by name" % label)
+
+
+def _parse_replicaof(value: str, label: str) -> tuple[str, int]:
+    # stated once for both doors. split at the last colon, so the refusal for a missing port names the
+    # port rather than reading a host's own colon as the separator
+    host, separator, port_text = value.rpartition(":")
+    if not separator or not host:
+        raise ValueError(
+            "%s must be HOST:PORT with a non-empty host, not %r" % (label, value))
+    if not port_text.isdigit() or not 1 <= int(port_text) <= 65535:
+        raise ValueError(
+            "%s needs a port between 1 and 65535 after the colon, not %r" % (label, port_text))
+    return host, int(port_text)
 
 
 def _load_initial_store(
@@ -302,6 +320,15 @@ def _write_buffer_high_water(value: str) -> int:
 
 def _follower_buffer_limit(value: str) -> int:
     return _numeric_limit(value, "follower buffer limit", "bytes")
+
+
+def _replicaof(value: str) -> str:
+    # the text is what reaches Server, which parses it again, so both doors refuse by one rule
+    try:
+        _parse_replicaof(value, "replicaof")
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from None
+    return value
 
 
 def _write_buffer_low_water(value: str) -> int:
@@ -588,6 +615,18 @@ def build_arg_parser() -> argparse.ArgumentParser:
              f" ({DEFAULT_FOLLOWER_BUFFER_LIMIT // (1024 * 1024)} MiB)",
     )
     parser.add_argument(
+        "--replicaof",
+        type=_replicaof,
+        default=None,
+        metavar="HOST:PORT",
+        help="run as a follower of the leader at HOST:PORT: copy its whole keyspace, apply every "
+             "later write it streams, answer reads and refuse writes with READONLY. the role is "
+             "fixed for the life of the process. the host is resolved, IPv4 only, on every "
+             "connect attempt, so a follower may start before its leader's name resolves. the "
+             "sync is unauthenticated, like everything else on this server. the default is None, "
+             "which runs this server as a leader",
+    )
+    parser.add_argument(
         "--incomplete-command-timeout",
         type=_incomplete_command_timeout,
         default=DEFAULT_INCOMPLETE_COMMAND_TIMEOUT_SECONDS,
@@ -658,6 +697,7 @@ class Server:
         rate_limit: int = DEFAULT_RATE_LIMIT,
         rate_limit_window: int = DEFAULT_RATE_LIMIT_WINDOW_SECONDS,
         follower_buffer_limit: int = DEFAULT_FOLLOWER_BUFFER_LIMIT,
+        replicaof: str | None = None,
     ) -> None:
         # checked here as well as in the parser, because Server is built directly by tests and by anything
         # embedding it: a negative limit would close every connection after its first reply instead
@@ -710,6 +750,8 @@ class Server:
         # per follower, and judged against unsent stream bytes only, after a flush attempt
         _check_not_negative(follower_buffer_limit, "follower_buffer_limit")
         self.follower_buffer_limit = follower_buffer_limit
+        leader = None if replicaof is None else _parse_replicaof(replicaof, "replicaof")
+        self.replicaof = replicaof
         # the last validation before self._loop, so every refusal here lands before the selector opens
         # and leaks no descriptor for the caller to close
         self._store = _load_initial_store(snapshot_path, ignore_snapshot, snapshot_interval)
@@ -720,6 +762,17 @@ class Server:
         self._loop = EventLoop(
             self._on_accept, self._on_readable, self._on_writable, SELECT_TIMEOUT_SECONDS
         )
+        # owned by the link and kept out of _connections: the outbound link is not a client, so it must
+        # not count against --max-connections or be drained as one. None on a leader
+        self._leader_link: replication.LeaderLink | None = None
+        # errors the leader's stream answered since the last completed sync, for the bounded warning
+        self._stream_errors = 0
+        if leader is not None:
+            # hidden and not deleted from the first read, its own snapshot included: until the first
+            # sync this is the leader's data as last saved, and only the leader's DEL removes a key
+            self._store.expiry_mode = ExpiryMode.HIDE
+            self._leader_link = replication.LeaderLink(
+                leader[0], leader[1], self._loop, self._install_store, self._apply_stream_command)
         self._running = False
         self._ran = False
         # None means not scheduled: an unrun Server fires neither arm, and an interval of 0 never gets a
@@ -788,12 +841,18 @@ class Server:
     @property
     def replication_role(self) -> bytes:
         # the replication role INFO and HELLO report, which is not any Connection's Role
+        if self._leader_link is not None:
+            return b"slave"
         return commands.server.REPLICATION_ROLE
 
     @property
     def replication_info(self) -> list[bytes]:
         # already shaped as INFO lines, because a handler may read this slot and call nothing on it
-        return [b"role:" + self.replication_role] + self._followers.info_lines(time.monotonic())
+        now = time.monotonic()
+        role = [b"role:" + self.replication_role]
+        if self._leader_link is not None:
+            return role + self._leader_link.info_lines(now)
+        return role + self._followers.info_lines(now)
 
     @property
     def armed_snapshot_interval(self) -> int:
@@ -916,9 +975,16 @@ class Server:
             logger.debug("%s", quiet)
 
     def _on_readable(self, conn: Connection) -> None:
+        # a three-value check: the link is this process's own connection to its leader, never a client
+        if conn.role is Role.LEADER_LINK:
+            self._guard(conn, self._leader_link.on_readable)
+            return
         self._guard(conn, self._read_and_dispatch)
 
     def _on_writable(self, conn: Connection) -> None:
+        if conn.role is Role.LEADER_LINK:
+            self._guard(conn, self._leader_link.on_writable)
+            return
         # the drain has two entry points and one body, so write interest is decided in exactly one place
         self._guard(conn, self._flush)
 
@@ -1096,6 +1162,15 @@ class Server:
         # falsy when the command is an ordinary one for the dispatcher, True when it was answered here,
         # _STOP_BATCH when nothing after it in the batch may be dispatched
         name = argv[0].upper()
+        if self._leader_link is not None:
+            if name == b"PSYNC":
+                conn.queue(resp.encode_error(_NO_CHAINED_REPLICATION))
+                return True
+            # only past the arity check, as Redis orders it, so a malformed write gets the arity error
+            if commands.registry.is_write_command(argv):
+                conn.queue(resp.encode_error(_READONLY))
+                return True
+            return False
         if conn.role is Role.FOLLOWER:
             # a follower sends ACKs and nothing else that is answered: a reply would land in the
             # stream it is reading, so anything else is counted and dropped
@@ -1194,6 +1269,11 @@ class Server:
         # inside _guard's own recovery, which is the one escape that takes the process with it
         if conn.closed:
             return
+        if conn.role is Role.LEADER_LINK:
+            # reached from _guard after the link's own step raised: the link closes its connection
+            # and schedules the resync, so nothing below, which is for tracked connections, applies
+            self._leader_link.link_lost(time.monotonic(), "closed after an unhandled exception")
+            return
         # a three-value check: only an inbound follower is in the set, never this process's own link
         if conn.role is Role.FOLLOWER:
             self._followers.detach(conn)
@@ -1231,6 +1311,61 @@ class Server:
         if self._followers.attached:
             self._guard_task("replication heartbeat", self._send_heartbeat)
         self._guard_task("stale follower check", self._close_stale_followers)
+        if self._leader_link is not None:
+            self._guard_task("leader link tick", self._tick_leader_link)
+
+    def _tick_leader_link(self) -> None:
+        self._leader_link.tick(time.monotonic())
+
+    def _start_replication(self, own_port: int) -> None:
+        # run() calls this inside _guard_task right after the bind line, with the port it bound, which
+        # the follower announces as REPLCONF listening-port; a leader has nothing to start
+        if self._leader_link is not None:
+            self._leader_link.start(own_port, time.monotonic())
+
+    def _stop_replication(self) -> None:
+        # idempotent: run() stops the link before the stop's save and _shutdown again on every way out,
+        # so no stream byte is applied after the snapshot is taken
+        if self._leader_link is not None:
+            self._leader_link.close()
+
+    def _install_store(self, store: Store) -> None:
+        # the swap is the whole install: every handler is handed self._store per dispatch, so the next
+        # command reads the synced keyspace and the old one is garbage
+        self._store = store
+        self._stream_errors = 0
+
+    def _apply_stream_command(self, argv: list[bytes], offset: int) -> None:
+        # the same dispatcher clients use, so the follower's semantics cannot drift from the leader's;
+        # IGNORE for the call alone, so the stream decides no expiry and clients go on seeing HIDE
+        store = self._store
+        store.expiry_mode = ExpiryMode.IGNORE
+        try:
+            response, _effects = commands.dispatch(store, None, argv)
+        finally:
+            store.expiry_mode = ExpiryMode.HIDE
+            # once per applied command, as on the leader, so no stale effect waits on the queue
+            store.take_effects()
+        if response[:1] == b"-":
+            self._note_stream_error(argv, offset, response)
+
+    def _note_stream_error(self, argv: list[bytes], offset: int, response: bytes) -> None:
+        # INCR, DECR and the list commands replay verbatim and re-read this follower's own copy, so an
+        # error is the one sign that copy already differs from the leader's; bounded like a failing task
+        self._stream_errors += 1
+        errors = self._stream_errors
+        if errors == 1:
+            logger.warning(
+                "applying %r from the leader's stream at offset %d answered %r, so this "
+                "follower's data no longer matches its leader's; later stream errors are logged "
+                "at DEBUG, with a count every %d, until the next full sync", argv[0][:32], offset,
+                response[1:].rstrip(b"\r\n")[:200], FAILURE_REPEATS_PER_LINE)
+        elif errors % FAILURE_REPEATS_PER_LINE == 0:
+            logger.warning("%d stream commands have answered an error since the last full sync",
+                           errors)
+        else:
+            logger.debug("applying %r from the leader's stream at offset %d answered %r",
+                         argv[0][:32], offset, response[1:].rstrip(b"\r\n")[:200])
 
     def _send_heartbeat(self) -> None:
         # the PING streams like any effect, so it advances the offset and reaches every follower in order
@@ -1283,7 +1418,8 @@ class Server:
         # its own method so a test can exercise one arming guard without driving run()'s loop, and the
         # reading is taken once here: both first deadlines are relative to when the server starts
         now = time.monotonic()
-        if self.expiry_sweep_interval:
+        # never on a follower: a sweep deletes on this clock, and only the leader's DEL may remove a key
+        if self.expiry_sweep_interval and self._leader_link is None:
             self._next_sweep_at = now + self._sweep_interval_seconds
         # snapshot_interval alone is not enough: its default is 60 while the path defaults to None, so
         # only this second check keeps that pairing from arming a save with nowhere to write
@@ -1404,6 +1540,7 @@ class Server:
 
     def _shutdown(self, listener: socket.socket) -> None:
         try:
+            self._stop_replication()
             for conn in list(self._connections):
                 # _abandon and not _close: after the loop _guard no longer applies
                 # would strand every connection after it with its descriptor open
@@ -1449,6 +1586,8 @@ class Server:
             # it is not a diagnostic, and it is the line the suite's launcher reads
             host, port = listener.getsockname()[:2]
             print(f"listening on {host}:{port}", flush=True)
+            # a raise here is one ERROR line and a retry from the tick after the backoff, never an exit
+            self._guard_task("leader link connect", lambda: self._start_replication(port))
             try:
                 while self._running:
                     self._loop.run_once()
@@ -1458,6 +1597,7 @@ class Server:
                 # leaving the select set stops accept dispatch while the socket stays open until _shutdown
                 # replacement server cannot bind this port yet
                 self._loop.unregister_listener(listener)
+                self._stop_replication()
                 # the reserve goes back before the save, not before the first sweep: at a full table the save
                 # cannot open its temporary file, and a failed save costs the keyspace where a figure
                 self._release_spare_descriptor()
@@ -1529,6 +1669,7 @@ def _parse_and_run(argv) -> None:
             rate_limit=args.rate_limit,
             rate_limit_window=args.rate_limit_window,
             follower_buffer_limit=args.follower_buffer_limit,
+            replicaof=args.replicaof,
             host=args.host,
         )
     except persistence.SnapshotError as exc:
