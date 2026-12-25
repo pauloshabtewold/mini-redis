@@ -120,9 +120,18 @@ what else the machine is doing. On p99 the reference is the denominator that mov
 a ratio of 2.8 to 5.4 times. I did not profile: `py-spy` needs root on macOS, nothing here
 runs as root, and the profiling session existed only for a result that missed.
 
-## Three findings
+## Four findings
 
 Each came from testing something that looked fine, and none is visible in the code.
+
+**Re-parsing a partial command from its start is quadratic.** The parser was a pure function
+over the read buffer, so every fragment that arrived re-walked every argument before it. One
+well-formed 4,000-argument command delivered in fragments cost **17.751 s** of parsing, and
+each doubling of the argument count took four times as long. Consuming the header and then
+each element as it completes brought the same command to **0.019 s**, and doubling now
+doubles. Commit `ebefef7` carries the fix and both figures. A later re-run of the commits on
+either side of it, one byte per read with 4-byte arguments on CPython 3.13.9, took 15.955 s
+and 0.020 s. A command that arrives in one read never paid this cost.
 
 **A length-prefixed format does not make a checksum redundant.** Every length prefix is a
 bounds check, so truncation is refused at every offset — but a flipped bit mostly is not.
