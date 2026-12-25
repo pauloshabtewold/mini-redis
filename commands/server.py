@@ -4,13 +4,24 @@ import resource
 import sys
 
 from commands.registry import Kind, Reply, SYNTAX_ERROR, command, wrong_arity
+from replication import NO_REPLID
 import resp
 
 # a constant and not read from installed metadata, so the reply does not need the project installed
 SERVER_VERSION = b"0.1.0"
 
-# named so a follower has one place to change
+# the role a dispatch with no server reports, and the leader's own: a server reports its role
+# through Server.replication_role, which these handlers read and never call
 REPLICATION_ROLE = b"master"
+# the Replication section with no server to ask, the in-process zero convention the Clients and
+# Stats sections follow
+_NO_SERVER_REPLICATION = [
+    b"role:" + REPLICATION_ROLE, b"connected_slaves:0",
+    b"master_replid:" + NO_REPLID, b"master_repl_offset:0",
+]
+# HELLO's vocabulary differs from INFO's for the same fact: Redis answers `replica` there and
+# `slave` in INFO, and a client library reads each from its own place
+_HELLO_ROLE = {b"slave": b"replica"}
 
 
 @command(b"PING", arity=-1, kind=Kind.OTHER)
@@ -53,10 +64,18 @@ def hello(store, conn, argv: list[bytes]) -> Reply:
         resp.encode_bulk_string(b"standalone"),
         resp.encode_bulk_string(b"role"),
         # the replication role, not Connection.role -- the two vocabularies are disjoint
-        resp.encode_bulk_string(REPLICATION_ROLE),
+        resp.encode_bulk_string(_hello_role(conn)),
         resp.encode_bulk_string(b"modules"),
         resp.encode_array([]),
     ]), []
+
+
+def _hello_role(conn) -> bytes:
+    # the same two-level guard INFO uses: no connection, or one no server accepted, is a leader's
+    if conn is None or conn.server is None:
+        return REPLICATION_ROLE
+    role = conn.server.replication_role
+    return _HELLO_ROLE.get(role, role)
 
 
 @command(b"DBSIZE", arity=1, kind=Kind.OTHER)
@@ -264,6 +283,8 @@ def _info_sections(store, conn) -> list[tuple[bytes, list[bytes]]]:
     # LLONG_MIN: three of its six columns read -9223372036854775808 while this report left them out
     received = 0 if (conn is None or conn.server is None) else conn.server.total_connections_received
     processed = 0 if (conn is None or conn.server is None) else conn.server.total_commands_processed
+    replication = (_NO_SERVER_REPLICATION if (conn is None or conn.server is None)
+                   else conn.server.replication_info)
 
     keyspace_fields = []
     live = store.live_count()
@@ -280,7 +301,7 @@ def _info_sections(store, conn) -> list[tuple[bytes, list[bytes]]]:
         (b"Memory", [b"used_memory:%d" % _used_memory_bytes()]),
         (b"Stats", [b"total_connections_received:%d" % received,
                     b"total_commands_processed:%d" % processed]),
-        (b"Replication", [b"role:" + REPLICATION_ROLE]),
+        (b"Replication", replication),
         (b"Keyspace", keyspace_fields),
     ]
 

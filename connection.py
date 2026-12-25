@@ -35,12 +35,15 @@ class Role(enum.StrEnum):
     test classifies the link as an ordinary client, which then rate-limits
     the process's own replication stream with no error anywhere.
 
-    StrEnum so a value can be rendered without conversion, which nothing
-    does today: INFO's one `role:` field is the replication role, a
-    constant, and `commands/server.py` says beside it that the two
-    vocabularies are disjoint. No log line here names a connection's role
-    either. The enum is what makes a typo an AttributeError at the line
-    that has it; the str is for a reader that does not exist yet.
+    replication.FollowerSet sets FOLLOWER on an accepted connection that
+    sends PSYNC, the leader link is built as LEADER_LINK, and the server
+    routes events by these values with three-value checks. StrEnum so a
+    value can be rendered without conversion, which nothing does: INFO's
+    `role:` field reads Server.replication_role, `master` or `slave`, and
+    never renders a Role, so the two vocabularies stay disjoint as
+    `commands/server.py` says beside HELLO. No log line names a
+    connection's role either. The enum is what makes a typo an
+    AttributeError at the line that has it.
     """
 
     CLIENT = "client"

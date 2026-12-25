@@ -2,15 +2,13 @@
 
 A Redis clone in Python: a single-threaded event loop speaking the RESP2 wire protocol
 over TCP, with **zero runtime dependencies**. Twenty-six commands, strings and lists, TTL
-expiry, snapshot persistence, backpressure, a connection cap and a per-connection rate
-limiter.
+expiry, snapshot persistence, backpressure, a connection cap, a per-connection rate
+limiter, and asynchronous leader-follower replication across separate processes.
 
-This is `v1` and it is finished. Leader-follower replication is specified in full and
-deliberately unbuilt; [Designed and not built](#designed-and-not-built) says what that
-leaves in the code. Three tags mark where it has been: `v1` closed the build, `v1.5` added
-the limiter, and `v1.6` is the repairs and the republications after it, with no new
-behaviour among them. Anything past the newest tag repairs something found in the closing
-commits or corrects something this page claimed.
+Three tags mark where it has been: `v1` closed the single-server build, `v1.5` added the
+limiter, and `v1.6` is the repairs and the republications after it, with no new behaviour
+among them. Replication came after `v1.6`, reversing this page's earlier decision to leave
+it unbuilt; [Replication](#replication) shows it running and says what it does not do.
 
 ## Quickstart
 
@@ -182,6 +180,8 @@ figure here was measured on the tree that ships.
 | `--expiry-sweep-interval` | 100 ms | the active sweep's own floor. Nothing under about 100 ms is reachable: the loop's `select()` timeout is 0.1 s |
 | `--shutdown-drain-timeout` | 5 s | bounds the wait for clients on the way out. `0` is the restrictive reading — no read pass — where `0` on the limits above is permissive |
 | `--host` | `127.0.0.1` | loopback, because there is no authentication. An empty host is refused; `0.0.0.0` asks for every interface by name |
+| `--replicaof` | none (a leader) | `HOST:PORT` makes this server a follower of that leader for the life of the process. A missing port, a port outside 1 to 65535 or an empty host is refused |
+| `--follower-buffer-limit` | 256 MiB | drops a follower whose unsent stream exceeds it once the kernel has taken what it will, and the follower full-resyncs; `0` removes it. The snapshot does not count, and followers are exempt from the three write-buffer flags above. Four times `--max-value-size`, so no one write trips it alone |
 | `--log-level` | `INFO` | `INFO` adds a line per connection opened and closed; `DEBUG` a line per dispatched command, never a key or a value |
 
 Every numeric flag but `--port` refuses a negative value at the CLI and again in
@@ -237,6 +237,37 @@ bounds how many budgets exist at once, not how often a client may open one. A cl
 library's handshake spends the budget too: `redis-py` opens with two `CLIENT SETINFO`
 commands, which this server answers `unknown command`, so `--rate-limit N` leaves it N − 2.
 
+**Replication has no failover and no partition tolerance.** There is no automatic failover
+and no leader election: when the leader dies, the followers keep serving reads of what they
+hold and refuse writes until it is back, and promoting one is not possible without a
+restart. There is no clustering or sharding; every follower holds the whole keyspace. There
+is no partial resync, so every reconnect sends the whole keyspace again. The sync is
+unauthenticated, like everything else here, so a follower port belongs on loopback or a
+trusted network. There is no chained replication: `PSYNC` to a follower is refused. A leader
+takes at most 8 followers and answers the next `PSYNC` with `ERR max number of followers
+reached (8)`. Since the sync is unauthenticated, any client that can reach the port can take
+a slot, and each follower holds its own copy of the snapshot on the leader until it drains.
+
+**A leader crash loses two kinds of acknowledged write.** Replication is asynchronous, so
+the first is the acknowledged writes still in the leader's follower buffers or in flight when it died:
+a follower they had not reached never gets them. The second is larger. With no failover the
+leader is restarted and loads its last snapshot, written every `--snapshot-interval` (60 s
+by default), and every follower then full-resyncs to that restarted state. So the writes
+since the leader's last snapshot are lost on the followers too, although they held them, and a leader
+restarted with no snapshot empties every follower. A clean `SIGTERM` stop saves first, so
+the second loss is a crash loss.
+
+**A follower's own clock decides what it hides.** It never deletes an expired key, but it
+answers a read of one as absent by its own clock, so two hosts whose clocks disagree can
+disagree for that long about whether a key is still there. The leader's `DEL` settles it.
+
+**A full sync blocks the leader for the length of one snapshot encode.** `PSYNC` encodes the
+keyspace on the one thread, the same `persistence.encode` a save runs, so every client waits
+the save-encode time measured above: 64 to 78 ms at 100,000 keys of 16-byte keys and
+100-byte values. [docs/MEASUREMENTS.md](docs/MEASUREMENTS.md) says how, under "The cost of a
+snapshot". A follower also resolves its leader's name with a blocking lookup once per
+connect attempt, so a slow resolver pauses that follower's loop.
+
 **Client libraries.** `redis-py` below 8.2 needs `protocol=2`; the default constructor sends
 `HELLO 3` and this server answers `NOPROTO`. From 8.2.0 the default constructor connects. `.incr()` and `.decr()` send `INCRBY`/`DECRBY`,
 which are not implemented — `execute_command("INCR", k)` reaches it. `pipeline()` defaults
@@ -244,24 +275,148 @@ to `transaction=True` and fails on `EXEC`; `pipeline(transaction=False)` works.
 `redis-cli` works for ordinary commands and `--pipe`, `-x`, `-r`, `--no-raw`, `--stat` and
 `--latency`. The keyspace-walking modes do not work at all: `--scan`, `--bigkeys`,
 `--memkeys` and `--hotkeys` each print `SCAN error: ERR unknown command 'SCAN'` and stop.
-`--eval` needs `EVAL`, and `--rdb` sends two `REPLCONF`s before it reaches `SYNC`.
+`--eval` needs `EVAL`. `--rdb` sends `REPLCONF capa eof` and `REPLCONF rdb-only 1`, is
+answered `ERR Unrecognized REPLCONF option: rdb-only`, then sends `SYNC`, is answered
+`ERR unknown command 'SYNC'`, and exits 1 with no file: followers here speak `PSYNC` only.
 
-## Designed and not built
+## Replication
 
-Leader-follower replication is specified in full and deliberately unbuilt. `replication.py`
-holds a docstring and nothing else. That is a decision: I cut it at the point where stopping
-left nothing half-built, and I do not intend to build it. The rate limiter was cut in the
-same decision and built afterwards; `v1` does not contain it and the tree does.
+One leader and any number of followers, each its own process. A follower started with
+`--replicaof HOST:PORT` copies the leader's whole keyspace, then applies every later write
+in the order the leader applied it. It answers reads and refuses writes. Replication is
+asynchronous: the leader answers the client first and the followers catch up after.
 
-Four things are in the code and put to no use by a running server, and I would rather say so
-than leave them to be found. `Connection` knows three roles — `client`, `follower` and
-`leader_link` — and the rate limiter exempts the last two, but nothing sets them, so the
-exemption runs on every command with nothing to apply to. The `replication_state` slot holds
-`None`. Every handler returns its reply with a list of the effects a follower would need
-replayed; `server.py` reads that list and throws it away, together with the store's own
-queue of expiry deletions. And `PEXPIREAT` is registered for a stream that does not exist —
-it works as an ordinary command, and it is also the absolute form `EXPIRE` and `PEXPIRE`
-report as their effect, so a follower applying it later would compute the same deadline.
+```
+                writes and reads
+  clients ------------------------> leader
+                                      |  1. +FULLRESYNC <replid> <offset>, then the snapshot
+                                      |  2. every later write, in order, and a PING each second
+                                      v
+                            follower1, follower2 <------ reads ------ clients
+                                      |
+                                      +--> REPLCONF ACK <offset> each second, back to the leader
+```
+
+Three servers on one machine:
+
+```bash
+.venv/bin/python server.py --port 7100 --snapshot-path leader.mrdb
+.venv/bin/python server.py --port 7101 --snapshot-path follower1.mrdb --replicaof 127.0.0.1:7100
+.venv/bin/python server.py --port 7102 --snapshot-path follower2.mrdb --replicaof 127.0.0.1:7100
+```
+
+What came back from those three, kept as `info-capture-20261225T114459Z`, with each command
+on the line after `>`. The two `INFO` reads came two and a half seconds after the refused
+write, so both followers had sent an acknowledgement by then:
+
+  ```
+  > redis-cli -p 7100 SET foo bar
+  OK
+  > redis-cli -p 7101 GET foo
+  bar
+  > redis-cli -p 7101 SET foo baz
+  READONLY You can't write against a read only replica.
+
+  > redis-cli -p 7100 INFO replication
+  # Replication
+  role:master
+  connected_slaves:2
+  slave0:ip=127.0.0.1,port=7101,state=online,offset=45,lag=0
+  slave1:ip=127.0.0.1,port=7102,state=online,offset=59,lag=0
+  master_replid:881bc5f608094e28acd280a15881ab635d03cb70
+  master_repl_offset:59
+
+  > redis-cli -p 7101 INFO replication
+  # Replication
+  role:slave
+  master_host:127.0.0.1
+  master_port:7100
+  master_link_status:up
+  master_last_io_seconds_ago:0
+  master_sync_in_progress:0
+  slave_repl_offset:59
+  connected_slaves:0
+  master_replid:881bc5f608094e28acd280a15881ab635d03cb70
+  master_repl_offset:59
+  ```
+
+`INFO replication` uses Redis's field names, so `redis-cli` and `redis-py` read it as they
+read a real server's. On the leader, `master_repl_offset` counts every byte of the stream
+and each `slaveN` line is one follower: `offset` is the last offset it acknowledged, so
+the difference is how many stream bytes it has not yet acknowledged, the leader's `PING`s
+included. A follower acknowledges once a second, so that count can be up to a second stale,
+and `lag` is seconds since that acknowledgement. `state` reads `send_bulk` while snapshot bytes
+for that follower are still queued on the leader, and until the follower acknowledges, at any
+offset, after the last of them has left; it reads `online` after. In the transcript `slave0` had applied all 59 bytes,
+as its own `slave_repl_offset` shows, but its last acknowledgement named 45: the 14 bytes
+between are the leader's once-a-second `PING`, not a write. Read within a second of the
+followers linking, the same two lines said `state=online,offset=0,lag=0` while
+`master_repl_offset` was 31 (`info-capture-early-20261225T114456Z`). On a follower,
+`master_link_status` is `up` while the stream is flowing and `slave_repl_offset` is how far
+into it this follower has applied.
+
+What streams is the list of effects each command already returns, never the command the
+client sent: `SET k v EX 10` reaches a follower as `SET` and an absolute `PEXPIREAT`, so
+both servers expire the key at the same instant, and `NX` and `XX` are decided on the
+leader. A follower never expires a key itself. It hides one whose deadline has passed and
+removes it when the leader's `DEL` arrives. A follower that loses its link keeps serving
+what it held and reconnects with a doubling backoff, and every reconnect is a full resync.
+A follower that stops reading is dropped once its unsent stream passes
+`--follower-buffer-limit`, and it full-resyncs when it comes back; the leader never waits
+for one.
+
+The figures come from one run of `scripts/replication_bench.py`, kept as
+`bench-20261225T101902Z`, on one Apple M2 with 8 GB of memory under macOS 14.2.1 and
+CPython 3.13.9, over loopback, with the leader, the followers and the client as separate
+processes on the same machine. The one-minute load average was 2.52 when the bench started
+and 3.42 when it ended. Every value is printed as the capture holds it, unrounded.
+[docs/MEASUREMENTS.md](docs/MEASUREMENTS.md) says how each one is taken:
+
+| what (Apple M2, macOS 14.2.1, loopback) | figure | runs |
+| --- | --- | --- |
+| delay, leader `+OK` for a new key to the first follower `GET` that returns it | median 57833 ns, p99 80500 ns | n=10000 |
+| floor: the same follower's `GET` round trip on a key it already holds, same run | median 50750 ns, p99 58125 ns | n=10000 |
+| catch-up, follower killed and relaunched until its offset reaches the leader's, 10,000 keys | 0.072752167 s, of which 72322792 ns to link-up and 429375 ns after it | n=1 |
+| the same at 100,000 keys | 0.2054865 s, of which 203421375 ns to link-up and 2065125 ns after it | n=1 |
+
+Most of the delay is the read that observes it. The bench can only see a write arrive by
+asking the follower for it, so every delay sample holds at least one `GET` round trip, and
+the floor row is that round trip timed on the same connection right after: its median is
+most of the delay's. Nothing is subtracted from either. Catch-up is one run per keyspace
+size, an observation and not a band. Most of it is the relaunched process itself, since a
+follower reports its link up only once the snapshot is installed.
+
+Leader throughput from `redis-benchmark 7.2.7 -n 100000 -c 50 -t set,get` in the same
+capture, each cell the lowest to the highest of its runs, with the follower counts taken in
+alternating order:
+
+| test (Apple M2, macOS 14.2.1) | 0 followers | 1 follower | 2 followers | runs per cell |
+| --- | --- | --- | --- | --- |
+| `SET`, `-P 1` | 49358.34 to 50813.01 req/s | 33090.67 to 33444.82 req/s | 29061.32 to 29394.47 req/s | n=3 |
+| `SET`, `-P 16` | 177619.89 to 179211.45 req/s | 138121.55 to 138696.25 req/s | 112359.55 to 126262.62 req/s | n=3 |
+| `GET`, `-P 1` | 53821.31 to 55035.77 req/s | 53333.33 to 54347.82 req/s | 53050.4 to 56785.91 req/s | n=3 |
+| `GET`, `-P 16` | 209205.03 to 210526.31 req/s | 204918.03 to 212314.23 req/s | 205338.81 to 228310.5 req/s | n=3 |
+
+A write costs the leader more with each follower attached: its effects are queued to every
+follower, and the followers run on the same cores as the leader and the benchmark. A read
+streams nothing and its bands overlap at every follower count. These are a different run
+at a different load from the benchmark tables above, so compare rows within this table and
+not across the two.
+
+The live proof is `scripts/replication-live-run.sh`: a leader and two followers in their
+own containers from `docker-compose.replication.yml`, 20,000 writes while `follower2` is
+killed after write 5,000 and started again after write 10,000, every write after the
+restart paced so that `follower2` has to full-resync while writes continue, and the three
+keyspaces compared by digest at the end. In 1 run on the same Mac under macOS 14.2.1, with
+Docker in a colima VM and a cold image cache, kept as `live-cold-20261225T102226Z` and taken
+at a load average of 2.16 before and 2.64 after, `follower2`'s link came up at write 10100,
+4.2 s in, and the last write went at 130.9 s. All three servers then reported the sha256
+digest `06255733b5ef2cd07f02c242935e25d67c8f2fd2f052dc7e5c0749f167bf446e`, a has-TTL count
+of 5000 and a `DBSIZE` of 5026. A second run on the cached image,
+`live-cold2-20261225T102518Z`, ended with the same digest and counts.
+
+[docs/REPLICATION.md](docs/REPLICATION.md) is the one-page explanation: how a sync runs,
+why asynchronous, and exactly what is lost if the leader dies.
 
 ## Alternatives I rejected
 
@@ -276,9 +431,16 @@ parent's socket state. The alternatives that stay in one process and do not fork
 write landing mid-save produces a file that decodes cleanly into a keyspace that never
 existed. So the pause is accepted whole and priced.
 
-**`PSYNC`-style partial resync** would have let a reconnecting follower say where it
-stopped, and needs the leader to keep a backlog and do offset bookkeeping. It demonstrates
-nothing the full sync does not.
+**`PSYNC`-style partial resync** would let a reconnecting follower say where it stopped
+and receive only what it missed, and needs the leader to keep a backlog of the stream and
+match offsets against it. Every reconnect here is a full resync instead: it is the one
+path that must exist anyway for a new follower, a reconnect costs one snapshot encode and
+transfer, and a backlog is memory a lone leader would pay for nothing.
+
+**Synchronous replication**, where the leader waits for followers before answering, would
+close the in-flight window a leader crash loses. On one thread it would also stall every
+client behind the slowest follower, so the leader answers first and the loss is stated
+under [Limits](#limits).
 
 ## Layout
 
@@ -290,12 +452,15 @@ resp.py         RESP2 parser and serializer
 store.py        keyspace, expiry index, pending-effects queue
 persistence.py  versioned snapshot format, atomic save/load
 ratelimit.py    per-connection sliding-window rate limiter, off by default
-replication.py  a docstring and nothing else; specified in full, deliberately unbuilt
+replication.py  the leader's follower set and the follower's link: full sync, stream, ACKs, reconnect
 commands/       __init__.py, registry.py, server.py, string.py and list.py; twenty-six commands total
 Dockerfile      single-service image: non-root user, snapshot in a volume at /data
 tests/          test suite, run in CI against Python 3.11, 3.13 and 3.14
-scripts/        check-the-front-page.sh: clones this repository and runs the commands on this page
-docs/           DESIGN.md, why each module is shaped this way; MEASUREMENTS.md, how every figure was taken
+scripts/        check-the-front-page.sh: clones this repository and runs the commands on this page;
+                replication_bench.py and replication-live-run.sh: the measurements and the live proof
+docker-compose.replication.yml  dev only: the leader and two followers the live proof runs
+docs/           DESIGN.md, why each module is shaped this way; MEASUREMENTS.md, how every figure was taken;
+                REPLICATION.md, how replication works and what it loses
 ```
 
 ### In a container

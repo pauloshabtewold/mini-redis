@@ -3,6 +3,8 @@ admin commands -- DBSIZE, KEYS, FLUSHALL, INFO, CONFIG GET -- against a real ser
 subprocess, driven through redis-py rather than through dispatch() directly.
 """
 
+import re
+
 import redis
 
 
@@ -76,9 +78,12 @@ def test_info_with_no_section_reports_the_full_set_of_fields(redis_client):
     assert info["blocked_clients"] == 0
     assert info["db0"] == {"keys": 1, "expires": 0}
     assert isinstance(info["used_memory"], int)
+    # the replication section now carries the leader's three fields as well, so the exact pin moved with
+    # it: connected_slaves, master_replid and master_repl_offset are what a replica and redis-cli read
     assert set(info) == {
         "redis_version", "connected_clients", "blocked_clients", "used_memory",
-        "total_connections_received", "total_commands_processed", "role", "db0",
+        "total_connections_received", "total_commands_processed", "role", "connected_slaves",
+        "master_replid", "master_repl_offset", "db0",
     }, info
 
 
@@ -101,7 +106,12 @@ def test_the_two_counters_count_what_a_live_server_has_done(redis_client):
 
 def test_info_with_a_section_name_filters_to_it(redis_client):
     r = redis_client
-    assert r.info("replication") == {"role": "master"}
+    # exact, so a field leaking in from another section still fails; the replid is random per process,
+    # so it is matched by shape rather than by value
+    info = r.info("replication")
+    replid = info.pop("master_replid", None)
+    assert info == {"role": "master", "connected_slaves": 0, "master_repl_offset": 0}, info
+    assert re.fullmatch("[0-9a-f]{40}", str(replid)), replid
 
 
 def test_config_get_save_reports_the_servers_own_interval(redis_client):

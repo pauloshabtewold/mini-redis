@@ -100,7 +100,7 @@ def set_(store, conn, argv: list[bytes]) -> Reply:
     # keep_ttl=False clears the very deadline this command was written to preserve
     effects = [[b"SET", key, value] + ([_KEEPTTL_TOKEN] if keep_ttl else [])]
     if deadline is not None:
-        if deadline <= store.now_ms():
+        if store.has_passed(deadline):
             # a past deadline deletes here, so the DEL rides with the command: a follower may not
             # remove a key on its own. EX/PX reach this too -- 6 of 20,000 `SET k v PX 1` calls did
             store.remove(key)
@@ -169,7 +169,7 @@ def _apply_expiry(store, key: bytes, deadline_ms: int) -> Reply:
     # the DEL rides with this command: a follower may not remove a key on its own initiative
     if store.lookup(key) is None:
         return resp.encode_integer(0), []
-    if deadline_ms <= store.now_ms():
+    if store.has_passed(deadline_ms):
         store.remove(key)
         return resp.encode_integer(1), [[b"DEL", key]]
     store.expire_at(key, deadline_ms)

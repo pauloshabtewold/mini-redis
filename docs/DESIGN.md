@@ -64,8 +64,11 @@ with its frame.
 
 **One lookup answers every existence question.** `SET`'s `NX`/`XX`, `INCR`'s
 read-modify-write, every type check and a plain `GET` all go through `Store.lookup()`, never
-a raw dict test. A key past its deadline is deleted the moment that lookup finds it, so no
-handler can see a key its own logic already considers gone. `DBSIZE`, `KEYS` and `INFO`'s
+a raw dict test. On a leader, which runs the store's default `EXPIRE` mode, a key past its
+deadline is deleted the moment that lookup finds it, so no handler can see a key its own
+logic already considers gone. A follower's lookup hides such a key without deleting it
+(`HIDE`), applies its leader's stream with no expiry decision at all (`IGNORE`), and only
+the leader's `DEL` removes the key. `DBSIZE`, `KEYS` and `INFO`'s
 keyspace line are the deliberate exception: counting or listing through `lookup()` would
 delete every expired key they scanned past, so all three read the keyspace directly and
 filter what they report.
@@ -91,11 +94,13 @@ in the p99. The sample is drawn without replacement in O(1) per draw, through an
 beside the expiry map.
 
 **A reply and its effect are different facts.** Every handler returns reply bytes and a list
-of the effects a follower would need replayed — `PING` included, where the list is always
+of the effects a follower needs replayed, `PING` included, where the list is always
 empty. What a client sees is not the whole of what happened: a `GET` that finds an expired
 key has to produce a deletion nobody asked for, with no write command in the request to
 carry it, so that `DEL` goes onto the store's own queue instead. Both lists reach
-`server.py` and both are discarded there, because replication is specified and unbuilt.
+`server.py`, which streams the store's queue first and the handler's effects after it to
+every attached follower, and the expiry sweep's `DEL`s once the sweep ends. With no follower
+attached nothing is encoded, so a leader nobody follows pays nothing for either list.
 
 **The last `LPOP` off a list emits no `DEL` beside the pop.** A follower applies the pop
 through its own dispatcher and triggers the identical empty-container cleanup against its
@@ -271,6 +276,60 @@ owes bytes does not close it: the client is finished asking and still reading, a
 from it stops because end of input stays readable and would wake every pass. Outside the
 drain, end of input is taken for a dead peer.
 
+## Replication
+
+**Effects stream, commands do not.** The leader sends each command's effect list, so what a
+follower replays is already resolved: `NX` and `XX` are decided, a relative TTL is an
+absolute `PEXPIREAT`, and a deadline already past is a `DEL`. `INCR`, `DECR` and the four
+list commands stream as themselves and re-read the follower's copy, which is the leader's
+exactly as long as the full sync and the in-order stream hold; an error reply while applying
+one is logged, because it can only mean the copies have already parted.
+
+**Three expiry modes, not a flag.** A leader's store runs `EXPIRE`, the behaviour above. A
+follower's serves clients in `HIDE`, which answers an expired key as absent and keeps it,
+and applies the stream in `IGNORE`, where nothing has passed: a replayed `PEXPIREAT` whose
+deadline this clock already deems past must store the deadline, or the key is gone here
+while the leader still holds it and the next `INCR` from the stream diverges. A follower
+arms no expiry sweep for the same reason.
+
+**The leader link is not a tracked connection.** An inbound follower is an accepted socket
+and stays in the connection set, so the cap, the stalled-command sweep and the shutdown drain
+treat it as they treat anything accepted. The outbound link a follower makes is registered
+with the event loop and kept out of that set: it is not a client, it must not count against
+`--max-connections`, and the drain must not wait on it. Every check that routes an event is
+a three-value check on the connection's role, because `follower` and `leader_link` point
+opposite ways and a two-value test would treat the link as a client.
+
+**A follower has its own buffer rule.** The client rules would kill a full sync: the snapshot
+alone can exceed `--write-buffer-limit`, and a paused follower cannot send the `ACK`s that
+keep it attached. A follower is exempt from both and capped by `--follower-buffer-limit`
+instead, counted over stream bytes only and judged after a flush attempt, so the figure is
+what the kernel refused rather than what was queued an instant ago. Every place that queues
+stream bytes flushes each follower right away, which is what bounds a dead peer that never
+turns writable. A follower that stops sending `ACK`s is dropped after ten seconds. At most
+`MAX_FOLLOWERS`, 8, are attached at once, so the leader holds at most eight snapshot copies,
+plus up to `--follower-buffer-limit` of stream each while that limit is set; the next `PSYNC`
+is refused before any encode and the connection stays a client.
+
+**Every follower failure ends the same way.** From a refused connection to a corrupt snapshot,
+the follower keeps its data, serves it read-only, waits and tries again. The wait doubles from
+0.1 s to a 2 s cap and resets after a completed sync, and the leader's name is resolved again on
+every attempt, so a follower can start before its leader. The first failure of an outage is
+logged as a warning and the rest at debug, with a count every hundred, so a long outage is not
+a flood. On the leader, a follower that dies mid-snapshot is dropped alone.
+
+**The sync blocks.** `PSYNC` encodes the keyspace on the loop, the same encode a save runs,
+so nothing is written between the snapshot and the first stream byte and the stream starts
+exactly where the snapshot ends. `fork()` and an in-process copy taken across ticks were
+rejected for the snapshot itself, for the reasons under Persistence, and the cost is the
+same pause.
+
+**Deliberate differences from Redis.** There is no replication backlog and so no partial
+resync: every reconnect is a full resync. There are no chained replicas: `PSYNC` to a
+follower is refused. The snapshot is this server's own MRDB format and not RDB, so a real
+Redis replica cannot sync from it and `redis-cli --rdb` stops at `SYNC`. And the role comes
+from `--replicaof` at startup, and no `REPLICAOF` command changes it.
+
 ## Deliberate differences from real Redis
 
 Each of these is a choice, and each was checked against `redis-server 7.2.7`.
@@ -335,11 +394,18 @@ Each of these is a choice, and each was checked against `redis-server 7.2.7`.
   `0 0`, which the reference's own parser would refuse. A default-configured reference answers
   `3600 1 300 100 60 10000`. Only `GET` is implemented; every other subcommand answers
   `ERR syntax error`.
-- **`INFO` reports eight fields and no persistence section.** What a save is doing is a
-  property of the process rather than of the keyspace a client reads, and the reference's
-  persistence section reports mostly on a background save this server has no equivalent of.
-  Three of the eight — `blocked_clients` and two counters — exist because `redis-cli --stat`
-  reads exactly those and renders a missing field as `LLONG_MIN`. The two counters diverge
+- **`INFO` reports eleven fields on a leader and seventeen on a follower, and no persistence
+  section.** Both counts are read off `INFO` with one key in the keyspace, a leader with no
+  follower attached and a follower with its link up; each attached follower adds one `slaveN`
+  line to a leader's. The replication fields are `connected_slaves`, `master_replid` and
+  `master_repl_offset` beside `role` on a leader; a follower reports `master_host`,
+  `master_port`, `master_link_status`, `master_last_io_seconds_ago`,
+  `master_sync_in_progress` and `slave_repl_offset` as well. All carry Redis's own names
+  because `redis-cli` and `redis-py` read those names. What a save is doing is a property of
+  the process rather than of the keyspace a client reads, and the reference's persistence
+  section reports mostly on a background save this server has no equivalent of. Three of
+  them, `blocked_clients` and two counters, exist because `redis-cli --stat` reads exactly
+  those and renders a missing field as `LLONG_MIN`. The two counters diverge
   deliberately: a connection the cap refused is counted as received, and a command the rate
   limiter refused as processed, because a saturated server and a limited client should not
   read as idle.

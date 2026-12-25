@@ -7,3 +7,6 @@ __pycache__/
 *.egg-info/
 build/
 dist/
+
+# the live run's default proof dir: its transcripts must never be committed to this public repo
+replication-proof/

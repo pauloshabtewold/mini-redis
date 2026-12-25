@@ -1,5 +1,6 @@
 """The keyspace, the expiry index, and the pending-effects queue."""
 
+import enum
 import random
 import time
 from collections import deque
@@ -38,8 +39,31 @@ class WrongTypeError(Exception):
     message = b"WRONGTYPE Operation against a key holding the wrong kind of value"
 
 
+class ExpiryMode(enum.StrEnum):
+    """Who decides that a key past its deadline is gone.
+
+    Three values and not a flag, because the follower needs two behaviours that are each
+    the opposite of the leader's in a different way. EXPIRE is the leader's: a lookup that
+    finds an expired key removes it and queues the DEL its followers replay. HIDE is a
+    follower serving its clients: the key reads as absent and stays resident, since only
+    the leader's DEL may remove it -- a follower deleting on its own clock would diverge
+    with nothing said. IGNORE is a follower applying its leader's stream: no local expiry
+    decision at all, so a replayed PEXPIREAT whose deadline this clock already deems past
+    stores the deadline rather than deleting a key the leader still holds.
+
+    A StrEnum, like `connection.Role`, so a typo is an AttributeError at the line that has it.
+    """
+
+    EXPIRE = "expire"
+    HIDE = "hide"
+    IGNORE = "ignore"
+
+
 class Store:
     def __init__(self) -> None:
+        # EXPIRE by default because a leader is the one that decides expiry: lookup removes an
+        # expired key and queues the DEL that its followers replay
+        self.expiry_mode = ExpiryMode.EXPIRE
         self._data: dict[bytes, object] = {}
         self._expiry: dict[bytes, int] = {}
         self._effects: list[list[bytes]] = []
@@ -58,6 +82,13 @@ class Store:
         # deadline equal to now has passed. now is an argument so many keys read the clock once
         return deadline is not None and deadline <= now
 
+    def has_passed(self, deadline: int | None) -> bool:
+        # the public form the handlers use, and the one that reads the mode: in IGNORE nothing has
+        # passed, so a stream-applied deadline is stored whatever this process's clock says
+        if self.expiry_mode is ExpiryMode.IGNORE:
+            return False
+        return self._has_passed(deadline, self.now_ms())
+
     def lookup(self, key: bytes, kind: bytes | None = None) -> object | None:
         # the one place any handler may ask whether a key exists: a raw `key in self._data`
         # elsewhere would let a follower diverge from its leader with nothing said
@@ -65,7 +96,11 @@ class Store:
         if value is _MISSING:
             return None
         deadline = self._expiry.get(key)
-        if self._has_passed(deadline, self.now_ms()):
+        if self.has_passed(deadline):
+            if self.expiry_mode is ExpiryMode.HIDE:
+                # absent to the caller and still resident: removing it here is the follower
+                # deciding expiry on its own clock, and the leader's DEL is what removes it
+                return None
             # on the queue rather than back to the caller: the other producer is the expiry
             # sweep, which runs after select() with no command and no handler to return from
             self.remove(key)

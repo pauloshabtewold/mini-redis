@@ -300,10 +300,17 @@ def test_info_with_no_arguments_reports_every_section(store, conn):
     assert isinstance(info["used_memory"], int)
     # exactly this field set: no uptime, which needs a monotonic clock, and no persistence fields. the three
     # beyond the original five are what redis-cli --stat renders as LLONG_MIN when missing, three of six
+    # the replication section's three leader fields joined the set, read here through the fallback a
+    # connection with no server gets: no followers, a replid of forty zeros and an offset of 0
     assert set(info) == {
         "redis_version", "connected_clients", "blocked_clients", "used_memory",
-        "total_connections_received", "total_commands_processed", "role", "db0",
+        "total_connections_received", "total_commands_processed", "role", "connected_slaves",
+        "master_replid", "master_repl_offset", "db0",
     }, info
+    assert info["connected_slaves"] == 0
+    assert info["master_repl_offset"] == 0
+    # parse_info turns forty zeros into the integer 0, so the line itself is what is checked
+    assert b"\r\nmaster_replid:" + b"0" * 40 + b"\r\n" in body, body
 
 
 def test_the_three_counters_stat_reads_are_zero_for_a_connection_no_server_accepted(store, conn):
@@ -681,3 +688,38 @@ def test_arity_errors(store, conn, argv, expected):
 ])
 def test_config_subcommand_and_arity_errors(store, conn, argv, expected):
     assert commands.dispatch(store, conn, argv) == (expected, [])
+
+
+# M-001-S10-djzd
+def test_M_001_S10_djzd_info_on_a_server_with_no_follower_reports_exactly_the_documented_fields():
+    # a real accepted connection, so the replication section is read from the server and not the fallback
+    with listening() as (server, connect, _listener):
+        client = connect()
+        client.settimeout(5)
+        pump(server)
+        client.sendall(b"*3\r\n$3\r\nSET\r\n$1\r\nk\r\n$1\r\nv\r\n")
+        pump(server)
+        assert client.recv(64) == b"+OK\r\n"
+        client.sendall(b"*1\r\n$4\r\nINFO\r\n")
+        reply = b""
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            pump(server, times=1)
+            try:
+                client.settimeout(0.05)
+                chunk = client.recv(65536)
+            except TimeoutError:
+                chunk = b""
+            reply += chunk
+            header, _, rest = reply.partition(b"\r\n")
+            if header.startswith(b"$") and len(rest) >= int(header[1:]) + 2:
+                break
+        info = parse_info(reply.split(b"\r\n", 1)[1][:-2].decode("ascii"))
+        assert set(info) == {
+            "redis_version", "connected_clients", "blocked_clients", "used_memory",
+            "total_connections_received", "total_commands_processed", "role", "connected_slaves",
+            "master_replid", "master_repl_offset", "db0",
+        }, info
+        assert info["role"] == "master"
+        assert info["connected_slaves"] == 0
+        assert info["master_repl_offset"] == 0
