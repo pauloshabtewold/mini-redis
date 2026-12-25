@@ -230,7 +230,7 @@ def test_M_002_S2_djzd_every_write_command_reaches_two_followers_and_their_offse
 
 def test_M_002_S5_djzd_a_follower_sigkilled_while_writes_continue_catches_up_when_relaunched(fleet):
     _lproc, lport, leader = fleet.start()
-    fproc, fport, follower = fleet.follower(lport)
+    fproc, _fport, follower = fleet.follower(lport)
     link_up(follower)
     for i in range(50):
         leader.set("k%d" % i, "v%d" % i, ex=300)
@@ -343,37 +343,38 @@ def test_M_002_S6_djzd_a_follower_stopped_in_send_bulk_then_killed_leaves_the_le
 
 def test_M_002_S9_djzd_a_sigstopped_follower_past_the_buffer_limit_is_dropped_and_resyncs_after_sigcont(fleet):
     err_path = fleet.tmp_path / "leader.err"
-    err = open(err_path, "wb")
-    fleet.files.append(err)
-    _lproc, lport, leader = fleet.start(
-        ["--follower-buffer-limit", "1048576", "--snapshot-interval", "0"], stderr=err)
-    leader.set("seed", "1")
-    fproc, fport, follower = fleet.follower(lport)
-    link_up(follower)
+    # the child holds its own copy of the descriptor from Popen, so this handle closing when the test
+    # body ends leaves the leader's stderr open for its whole life; the file is read by path below
+    with open(err_path, "wb") as err:
+        _lproc, lport, leader = fleet.start(
+            ["--follower-buffer-limit", "1048576", "--snapshot-interval", "0"], stderr=err)
+        leader.set("seed", "1")
+        fproc, fport, follower = fleet.follower(lport)
+        link_up(follower)
 
-    fproc.send_signal(signal.SIGSTOP)
-    _load_32_mib(leader, ttl=600)
-    assert leader.ping() is True
+        fproc.send_signal(signal.SIGSTOP)
+        _load_32_mib(leader, ttl=600)
+        assert leader.ping() is True
 
-    def warnings():
-        return [line for line in err_path.read_bytes().decode(errors="replace").splitlines()
-                if line.startswith("WARNING")]
+        def warnings():
+            return [line for line in err_path.read_bytes().decode(errors="replace").splitlines()
+                    if line.startswith("WARNING")]
 
-    deadline = time.monotonic() + 8
-    while not any("1048576" in line and "127.0.0.1" in line for line in warnings()):
-        assert time.monotonic() < deadline, ("no buffer-limit WARNING within 8 s", warnings())
-        assert leader.ping() is True, "the leader stopped answering clients"
-        time.sleep(0.05)
-    assert not any("no ACK" in line for line in warnings()), warnings()
-    assert leader.get("seed") == b"1"
+        deadline = time.monotonic() + 8
+        while not any("1048576" in line and "127.0.0.1" in line for line in warnings()):
+            assert time.monotonic() < deadline, ("no buffer-limit WARNING within 8 s", warnings())
+            assert leader.ping() is True, "the leader stopped answering clients"
+            time.sleep(0.05)
+        assert not any("no ACK" in line for line in warnings()), warnings()
+        assert leader.get("seed") == b"1"
 
-    fproc.send_signal(signal.SIGCONT)
-    # the follower's own link can still read up for a moment after SIGCONT, before it reads the close,
-    # so the resync is judged by the leader's view: a fresh slaveN line for this port that is online
-    deadline = time.monotonic() + 30
-    while (slave_line(leader, fport) or {}).get("state") != "online":
-        assert time.monotonic() < deadline, ("the follower never re-attached", leader.info("replication"))
-        time.sleep(0.05)
-    link_up(follower, deadline_seconds=30)
-    caught_up(leader, [(follower, fport)])
-    assert_same_dump(leader, follower)
+        fproc.send_signal(signal.SIGCONT)
+        # the follower's own link can still read up for a moment after SIGCONT, before it reads the close,
+        # so the resync is judged by the leader's view: a fresh slaveN line for this port that is online
+        deadline = time.monotonic() + 30
+        while (slave_line(leader, fport) or {}).get("state") != "online":
+            assert time.monotonic() < deadline, ("the follower never re-attached", leader.info("replication"))
+            time.sleep(0.05)
+        link_up(follower, deadline_seconds=30)
+        caught_up(leader, [(follower, fport)])
+        assert_same_dump(leader, follower)
