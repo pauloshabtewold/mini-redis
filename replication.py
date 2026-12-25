@@ -312,7 +312,13 @@ class LeaderLink:
             # container not being up, a routine link failure and not a fault in this server
             self.link_lost(now, "cannot resolve %s: %s" % (self.host, exc))
             return
-        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        except BaseException:
+            # socket() EMFILE: nothing to give back, and the retry waits a doubled backoff like any
+            # other failed connect, or a full descriptor table is retried every 0.1 s for as long as it lasts
+            self._back_off()
+            raise
         try:
             sock.setblocking(False)
             error = sock.connect_ex(addresses[0][4])
@@ -329,9 +335,10 @@ class LeaderLink:
                 self._loop.unregister(conn)
                 raise
         except BaseException:
-            # every other failure here is this server's own (socket() EMFILE, the selector), so the
-            # socket goes back and the raise goes on to the caller's _guard_task to be logged as ERROR
+            # every other failure here is this server's own (the selector), so the socket goes back
+            # and the raise goes on to the caller's _guard_task to be logged as ERROR
             sock.close()
+            self._back_off()
             raise
         self._sock = sock
         self._conn = conn
@@ -459,6 +466,15 @@ class LeaderLink:
             position += len(_command(*argv))
             self._apply_command(argv, position)
 
+    def has_work_due(self, now: float) -> bool:
+        # the server asks before running tick under its guard: an idle tick counted there as a success
+        # would clear the failure count between two raising retries and log every retry as a new ERROR
+        if self.state is LinkState.DOWN:
+            return self._next_attempt_at is not None and now >= self._next_attempt_at
+        if self._last_io_at is not None and now - self._last_io_at > LINK_TIMEOUT_SECONDS:
+            return True
+        return self.state in (LinkState.TRANSFER, LinkState.STREAM) and now >= self._next_ack_at
+
     def tick(self, now: float) -> None:
         if self.state is LinkState.DOWN:
             if self._next_attempt_at is not None and now >= self._next_attempt_at:
@@ -498,7 +514,7 @@ class LeaderLink:
         self._last_io_at = None
         self._next_attempt_at = now + self._backoff
         delay = self._backoff
-        self._backoff = min(self._backoff * 2, RECONNECT_BACKOFF_MAX_SECONDS)
+        self._back_off()
         self._failures += 1
         if self._failures == 1:
             logger.warning(
@@ -512,6 +528,10 @@ class LeaderLink:
                            self.host, self.port, self._failures, reason)
         else:
             logger.debug("link to leader %s:%d is still down: %s", self.host, self.port, reason)
+
+    def _back_off(self) -> None:
+        # one doubling per failed attempt, whichever way it failed, so a raise and a refusal wait alike
+        self._backoff = min(self._backoff * 2, RECONNECT_BACKOFF_MAX_SECONDS)
 
     def close(self) -> None:
         # for shutdown: no reconnect is scheduled, so a tick after this does nothing

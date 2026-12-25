@@ -1312,7 +1312,10 @@ class Server:
             self._guard_task("replication heartbeat", self._send_heartbeat)
         self._guard_task("stale follower check", self._close_stale_followers)
         if self._leader_link is not None:
-            self._guard_task("leader link tick", self._tick_leader_link)
+            # asked first, so only a tick with work counts toward the task's failure episode: run on every
+            # loop pass, an idle one would reset the count between two raising retries
+            if self._leader_link.has_work_due(time.monotonic()):
+                self._guard_task("leader link tick", self._tick_leader_link)
 
     def _tick_leader_link(self) -> None:
         self._leader_link.tick(time.monotonic())
