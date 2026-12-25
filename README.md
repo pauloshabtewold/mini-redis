@@ -181,7 +181,7 @@ figure here was measured on the tree that ships.
 | `--shutdown-drain-timeout` | 5 s | bounds the wait for clients on the way out. `0` is the restrictive reading — no read pass — where `0` on the limits above is permissive |
 | `--host` | `127.0.0.1` | loopback, because there is no authentication. An empty host is refused; `0.0.0.0` asks for every interface by name |
 | `--replicaof` | none (a leader) | `HOST:PORT` makes this server a follower of that leader for the life of the process. A missing port, a port outside 1 to 65535 or an empty host is refused |
-| `--follower-buffer-limit` | 256 MiB | drops a follower whose unsent stream exceeds it once the kernel has taken what it will, and the follower full-resyncs; `0` removes it. The snapshot does not count, and followers are exempt from the three write-buffer flags above. Four times `--max-value-size`, so no one write trips it alone |
+| `--follower-buffer-limit` | 256 MiB | drops a follower whose unsent stream exceeds it once the kernel has taken what it will, and the follower full-resyncs; `0` removes it. The snapshot does not count, and followers are exempt from the three write-buffer flags above. Four times `--max-value-size`, so one `SET` at that size cannot trip it on its own. One `RPUSH` or `LPUSH` can: a push streams as sent, a request may carry up to `--max-multibulk` arguments of `--max-value-size` each, and a follower it puts over the limit is dropped and full-resyncs |
 | `--log-level` | `INFO` | `INFO` adds a line per connection opened and closed; `DEBUG` a line per dispatched command, never a key or a value |
 
 Every numeric flag but `--port` refuses a negative value at the CLI and again in
@@ -281,7 +281,7 @@ answered `ERR Unrecognized REPLCONF option: rdb-only`, then sends `SYNC`, is ans
 
 ## Replication
 
-One leader and any number of followers, each its own process. A follower started with
+One leader and up to 8 followers, each its own process. A follower started with
 `--replicaof HOST:PORT` copies the leader's whole keyspace, then applies every later write
 in the order the leader applied it. It answers reads and refuses writes. Replication is
 asynchronous: the leader answers the client first and the followers catch up after.
@@ -306,8 +306,11 @@ Three servers on one machine:
 ```
 
 What came back from those three, kept as `info-capture-20261225T114459Z`, with each command
-on the line after `>`. The two `INFO` reads came two and a half seconds after the refused
-write, so both followers had sent an acknowledgement by then:
+on the line after `>`. The capture set `foo` to `bar` once before either follower started,
+so the `GET` reads `bar` whether the full sync or the streamed write put it there. The offsets
+show the stream: both followers read `slave_repl_offset:0` just before this `SET`, and its 31
+bytes plus two 14-byte `PING`s make the 59 below. The two `INFO` reads came two and a half
+seconds after the refused write, so both followers had sent an acknowledgement by then:
 
   ```
   > redis-cli -p 7100 SET foo bar
@@ -376,7 +379,7 @@ and 3.42 when it ended. Every value is printed as the capture holds it, unrounde
 | --- | --- | --- |
 | delay, leader `+OK` for a new key to the first follower `GET` that returns it | median 57833 ns, p99 80500 ns | n=10000 |
 | floor: the same follower's `GET` round trip on a key it already holds, same run | median 50750 ns, p99 58125 ns | n=10000 |
-| catch-up, follower killed and relaunched until its offset reaches the leader's, 10,000 keys | 0.072752167 s, of which 72322792 ns to link-up and 429375 ns after it | n=1 |
+| catch-up, follower killed and relaunched until its offset reaches the leader's, 10,000 keys of 32-byte values | 0.072752167 s, of which 72322792 ns to link-up and 429375 ns after it | n=1 |
 | the same at 100,000 keys | 0.2054865 s, of which 203421375 ns to link-up and 2065125 ns after it | n=1 |
 
 Most of the delay is the read that observes it. The bench can only see a write arrive by
@@ -409,9 +412,9 @@ killed after write 5,000 and started again after write 10,000, every write after
 restart paced so that `follower2` has to full-resync while writes continue, and the three
 keyspaces compared by digest at the end. In 1 run on the same Mac under macOS 14.2.1, with
 Docker in a colima VM and a cold image cache, kept as `live-cold-20261225T102226Z` and taken
-at a load average of 2.16 before and 2.64 after, `follower2`'s link came up at write 10100,
-4.2 s in, and the last write went at 130.9 s. All three servers then reported the sha256
-digest `06255733b5ef2cd07f02c242935e25d67c8f2fd2f052dc7e5c0749f167bf446e`, a has-TTL count
+at a load average of 2.16 before and 2.64 after, `follower2`'s link was up by the first check,
+at write 10100 and 4.2 s in (the script checks every 100 writes), and the last write went at
+130.9 s. All three servers then reported the sha256 digest `06255733b5ef2cd07f02c242935e25d67c8f2fd2f052dc7e5c0749f167bf446e`, a has-TTL count
 of 5000 and a `DBSIZE` of 5026. A second run on the cached image,
 `live-cold2-20261225T102518Z`, ended with the same digest and counts.
 
