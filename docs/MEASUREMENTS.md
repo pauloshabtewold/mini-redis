@@ -87,28 +87,28 @@ too, because the loopback round trip is most of what is measured.
 
 ### The catch-up after a follower restart
 
-A band of one run per keyspace size, taken by `scripts/replication_bench.py` in the same run as
-the delay. The leader is loaded with the stated number of keys, the follower is killed with
-`SIGKILL`, the leader's `master_repl_offset` is read once, and the clock runs from just before
-the follower is relaunched until an `INFO` poll reads its `slave_repl_offset` at or past that
-offset. That holds the process's own startup, the full sync's snapshot encode on the leader, the
-transfer, the decode and the install. The two legs either side of the first poll that reads the
-link up are kept beside it, and the first is most of the figure, because a follower reports its
-link up only once the snapshot is installed. The bench polls every 5 ms, which is the resolution
-of every leg. The keyspace size, the load average kept with the captures and the host's process
-start time decide it, and one run is an observation, not a band a re-take must land in.
+A band of one run per keyspace size, taken by `scripts/replication_bench.py` in the same run as the
+delay. The leader is loaded with the stated number of keys, each holding a 32-byte value, the
+follower is killed with `SIGKILL`, the leader's `master_repl_offset` is read once, and the clock
+runs from just before the follower is relaunched until an `INFO` poll reads its `slave_repl_offset`
+at or past that offset. That holds the process's own startup, the full sync's snapshot encode on
+the leader, the transfer, the decode and the install. The two legs either side of the first poll
+that reads the link up are kept beside it, and the first is most of the figure, because a follower
+reports its link up only once the snapshot is installed. The bench polls every 5 ms, which is the
+resolution of every leg. The keyspace size, the load average kept with the captures and the host's
+process start time decide it, and one run is an observation, not a band a re-take must land in.
 
 ### The leader's throughput with followers
 
 A band of the stated runs per follower count, taken by `scripts/replication_bench.py` with
-`redis-benchmark 7.2.7 -n 100000 -c 50 -t set,get --csv` at `-P 1` and `-P 16`, against the
-leader with 0, 1 and 2 followers attached, the counts in alternating order (0, 1, 2, then 2, 1,
-0) so a slow stretch of the machine lands on every count. Each cell is the lowest and the highest
-rate `redis-benchmark` printed across those runs, unformatted. The benchmark's own output moves
-by about a fifth between runs, as the benchmark tables above say, so a re-take agrees if it lands
-in the band or near it. Every follower runs on the same host, so the figure with followers
-includes the cost of running them, not only the cost the leader pays to feed them. The load
-average before and after each run is in the captures, and a failed run stays in them with its
+`redis-benchmark 7.2.7 -n 100000 -c 50 -t set,get --csv` at `-P 1` and `-P 16`, against the leader
+with 0, 1 and 2 followers attached, the counts in alternating order (0, 1, 2, then 2, 1, 0) so a
+slow stretch of the machine lands on every count. Each cell is the lowest and the highest rate
+`redis-benchmark` printed across those runs, unformatted. The benchmark's own output moves by about
+a fifth between runs, as "Figures I cannot hand you a first reading for" below says, so a re-take
+agrees if it lands in the band or near it. Every follower runs on the same host, so the figure with
+followers includes the cost of running them, not only the cost the leader pays to feed them. The
+load average before and after each run is in the captures, and a failed run stays in them with its
 reason and counts toward the run count.
 
 ### The live replication proof

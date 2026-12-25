@@ -577,7 +577,7 @@ def test_M_001_S9_djzd_a_negative_follower_buffer_limit_is_refused_at_both_doors
     with pytest.raises(ValueError) as refusal:
         Server(0, follower_buffer_limit=-1)
     assert "follower_buffer_limit" in str(refusal.value), str(refusal.value)
-    # four times --max-value-size's 64 MiB, so one maximum-size write never fills a follower's allowance
+    # four times --max-value-size's 64 MiB, so one SET at the maximum size never fills a follower's allowance
     default = build_arg_parser().parse_args([]).follower_buffer_limit
     assert default == 268435456, default
     assert default == 4 * server_mod.DEFAULT_MAX_VALUE_SIZE == 4 * 67108864

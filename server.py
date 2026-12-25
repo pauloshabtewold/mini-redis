@@ -87,7 +87,9 @@ DEFAULT_RATE_LIMIT = 0
 DEFAULT_RATE_LIMIT_WINDOW_SECONDS = 1
 # the most unsent replication stream one follower may hold before it is dropped to full-resync, 0
 # removing the cap. 256 MiB is Redis's replica hard limit and four times the largest legal value, so
-# no single write can trip it alone, which a 64 MiB cap would on one SET at --max-value-size
+# one SET at --max-value-size cannot trip it, which it would under a 64 MiB cap. one RPUSH or LPUSH
+# can: a push streams as sent and may carry up to --max-multibulk values, so a single legal write can
+# pass the cap and drop a follower to full-resync
 DEFAULT_FOLLOWER_BUFFER_LIMIT = 256 * 1024 * 1024
 # the reference's own numbers, read off 7.2.7's expire.c:109-111: 20 keys a pass and a 1 ms budget
 # its 25 per cent is not reused -- SWEEP_RELOOP_THRESHOLD below is a share of the sample, not of a tick
@@ -611,8 +613,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="drop a follower whose unsent replication stream exceeds BYTES once the kernel has "
              "taken what it will; the follower reconnects and full-resyncs. the snapshot a full "
              "sync sends is not counted, and a follower is exempt from --write-buffer-limit and "
-             "the water marks, which would close or pause it on a large snapshot. two stalled "
-             "followers can hold twice BYTES of this server's memory. 0 means no limit, and "
+             "the water marks, which would close or pause it on a large snapshot. with the "
+             f"{replication.MAX_FOLLOWERS} followers a leader takes, stalled followers can hold "
+             f"up to {replication.MAX_FOLLOWERS} snapshots plus {replication.MAX_FOLLOWERS} times "
+             "BYTES of this server's memory. 0 means no limit, and "
              f"nothing is dropped for it; the default is {DEFAULT_FOLLOWER_BUFFER_LIMIT}"
              f" ({DEFAULT_FOLLOWER_BUFFER_LIMIT // (1024 * 1024)} MiB)",
     )
