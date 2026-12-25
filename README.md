@@ -243,7 +243,10 @@ hold and refuse writes until it is back, and promoting one is not possible witho
 restart. There is no clustering or sharding; every follower holds the whole keyspace. There
 is no partial resync, so every reconnect sends the whole keyspace again. The sync is
 unauthenticated, like everything else here, so a follower port belongs on loopback or a
-trusted network. There is no chained replication: `PSYNC` to a follower is refused.
+trusted network. There is no chained replication: `PSYNC` to a follower is refused. A leader
+takes at most 8 followers and answers the next `PSYNC` with `ERR max number of followers
+reached (8)`. Since the sync is unauthenticated, any client that can reach the port can take
+a slot, and each follower holds its own copy of the snapshot on the leader until it drains.
 
 **A leader crash loses two kinds of acknowledged write.** Replication is asynchronous, so
 the first is the acknowledged writes still in the leader's follower buffers or in flight when it died:

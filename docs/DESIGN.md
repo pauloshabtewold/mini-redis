@@ -306,7 +306,10 @@ keep it attached. A follower is exempt from both and capped by `--follower-buffe
 instead, counted over stream bytes only and judged after a flush attempt, so the figure is
 what the kernel refused rather than what was queued an instant ago. Every place that queues
 stream bytes flushes each follower right away, which is what bounds a dead peer that never
-turns writable. A follower that stops sending `ACK`s is dropped after ten seconds.
+turns writable. A follower that stops sending `ACK`s is dropped after ten seconds. At most
+`MAX_FOLLOWERS`, 8, are attached at once, so the leader holds at most eight snapshot copies,
+plus up to `--follower-buffer-limit` of stream each while that limit is set; the next `PSYNC`
+is refused before any encode and the connection stays a client.
 
 **Every follower failure ends the same way.** From a refused connection to a corrupt snapshot,
 the follower keeps its data, serves it read-only, waits and tries again. The wait doubles from

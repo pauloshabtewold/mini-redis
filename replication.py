@@ -54,6 +54,12 @@ RECONNECT_BACKOFF_MAX_SECONDS = 2.0
 # does not import server: a leader that stays down writes one line and then one per this many failures
 LINK_FAILURES_PER_LINE = 100
 
+# each attached follower holds its own copy of the snapshot in its write buffer until the kernel takes it,
+# and sync is unauthenticated, so without a cap every connection the port accepts could queue one: the cap
+# bounds the leader's follower memory at this many snapshots plus --follower-buffer-limit each. a constant
+# and not a flag, for the reason the constants above give
+MAX_FOLLOWERS = 8
+
 logger = logging.getLogger(__name__)
 
 # what INFO reports for the replication id when there is no server to ask: forty zeros is
@@ -111,6 +117,12 @@ class FollowerSet:
     @property
     def attached(self) -> bool:
         return bool(self._followers)
+
+    @property
+    def full(self) -> bool:
+        # the module constant read at call time, so a test that monkeypatches it is obeyed; a follower
+        # leaves the set when its connection closes, so a disconnect frees its slot
+        return len(self._followers) >= MAX_FOLLOWERS
 
     def attach(self, conn: Connection, store, now: float) -> bytes:
         # the encode runs on the loop, so no write lands between the snapshot and the first stream

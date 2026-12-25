@@ -158,6 +158,8 @@ _RATE_LIMITED = b"ERR rate limit exceeded"
 # what _intercept_replication answers for PSYNC: a sentinel and not a third bool, so the loop's one
 # test for it reads as what it means
 _STOP_BATCH = object()
+# names the figure, unlike _RATE_LIMITED: the cap is a constant of this server and not configuration
+_MAX_FOLLOWERS_REACHED = b"ERR max number of followers reached (%d)"
 # Redis's own words for both, so a client library that recognises a replica's refusal recognises it here
 _READONLY = b"READONLY You can't write against a read only replica."
 _NO_CHAINED_REPLICATION = (
@@ -1183,6 +1185,13 @@ class Server:
                     return _STOP_BATCH
             return True
         if name == b"PSYNC":
+            if self._followers.full:
+                # refused before the encode, so a refusal costs no snapshot; the connection stays a client
+                # and nothing streams to it, so a command pipelined behind the error is answered as usual
+                logger.warning("refusing follower %s: %d followers already attached",
+                               conn.addr, replication.MAX_FOLLOWERS)
+                conn.queue(resp.encode_error(_MAX_FOLLOWERS_REACHED % replication.MAX_FOLLOWERS))
+                return True
             self._attach_follower(conn)
             # the stream starts right after the snapshot, so a command pipelined behind PSYNC would
             # be answered into it
