@@ -181,7 +181,7 @@ figure here was measured on the tree that ships.
 | `--shutdown-drain-timeout` | 5 s | bounds the wait for clients on the way out. `0` is the restrictive reading — no read pass — where `0` on the limits above is permissive |
 | `--host` | `127.0.0.1` | loopback, because there is no authentication. An empty host is refused; `0.0.0.0` asks for every interface by name |
 | `--replicaof` | none (a leader) | `HOST:PORT` makes this server a follower of that leader for the life of the process. A missing port, a port outside 1 to 65535 or an empty host is refused |
-| `--follower-buffer-limit` | 256 MiB | drops a follower whose unsent stream exceeds it once the kernel has taken what it will, and the follower full-resyncs; `0` removes it. The snapshot does not count, and followers are exempt from the three write-buffer flags above. Four times `--max-value-size`, so one `SET` at that size cannot trip it. One `RPUSH` or `LPUSH` can: a push streams as sent, a request may carry up to `--max-multibulk` arguments of `--max-value-size` each, and a follower it puts over the limit is dropped and full-resyncs |
+| `--follower-buffer-limit` | 256 MiB | drops a follower whose unsent stream exceeds it once the kernel has taken what it will, and the follower full-resyncs; `0` removes it. The snapshot does not count, and followers are exempt from the three write-buffer flags above. Four times `--max-value-size`, so one `SET` at that size cannot trip it on its own. One `RPUSH` or `LPUSH` can: a push streams as sent, a request may carry up to `--max-multibulk` arguments of `--max-value-size` each, and a follower it puts over the limit is dropped and full-resyncs |
 | `--log-level` | `INFO` | `INFO` adds a line per connection opened and closed; `DEBUG` a line per dispatched command, never a key or a value |
 
 Every numeric flag but `--port` refuses a negative value at the CLI and again in
@@ -307,8 +307,8 @@ Three servers on one machine:
 
 What came back from those three, kept as `info-capture-20261225T114459Z`, with each command
 on the line after `>`. The capture set `foo` to `bar` once before either follower started,
-so the `GET` reads the value the full sync carried, not the streamed write. The offsets show
-the stream: both followers read `slave_repl_offset:0` just before this `SET`, and its 31
+so the `GET` reads `bar` whether the full sync or the streamed write put it there. The offsets
+show the stream: both followers read `slave_repl_offset:0` just before this `SET`, and its 31
 bytes plus two 14-byte `PING`s make the 59 below. The two `INFO` reads came two and a half
 seconds after the refused write, so both followers had sent an acknowledgement by then:
 

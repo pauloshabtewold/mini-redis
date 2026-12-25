@@ -56,8 +56,9 @@ LINK_FAILURES_PER_LINE = 100
 
 # each attached follower holds its own copy of the snapshot in its write buffer until the kernel takes it,
 # and sync is unauthenticated, so without a cap every connection the port accepts could queue one: the cap
-# bounds the leader's follower memory at this many snapshots plus --follower-buffer-limit each. a constant
-# and not a flag, for the reason the constants above give
+# bounds the leader's follower memory at this many snapshots plus --follower-buffer-limit each, and past
+# that limit the one batch of writes a follower is judged after. a constant and not a flag, for the
+# reason the constants above give
 MAX_FOLLOWERS = 8
 
 logger = logging.getLogger(__name__)

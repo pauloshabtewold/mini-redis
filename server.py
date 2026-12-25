@@ -615,8 +615,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
              "sync sends is not counted, and a follower is exempt from --write-buffer-limit and "
              "the water marks, which would close or pause it on a large snapshot. with the "
              f"{replication.MAX_FOLLOWERS} followers a leader takes, stalled followers can hold "
-             f"up to {replication.MAX_FOLLOWERS} snapshots plus {replication.MAX_FOLLOWERS} times "
-             "BYTES of this server's memory. 0 means no limit, and "
+             f"{replication.MAX_FOLLOWERS} snapshots plus {replication.MAX_FOLLOWERS} times BYTES "
+             "of this server's memory, and each follower is judged after the batch of writes that "
+             "carries it past BYTES is already queued. 0 means no limit, and "
              f"nothing is dropped for it; the default is {DEFAULT_FOLLOWER_BUFFER_LIMIT}"
              f" ({DEFAULT_FOLLOWER_BUFFER_LIMIT // (1024 * 1024)} MiB)",
     )
