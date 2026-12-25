@@ -62,8 +62,13 @@ class FollowerState:
         # when it attached rather than never
         self.last_ack_at = now
         self.stream_bytes_queued = 0
-        # False until the first REPLCONF ACK after PSYNC: a follower ACKs only once it has loaded the
-        # snapshot, and an empty write buffer says only that the kernel took the rest, not that it arrived
+        # the offset the FULLRESYNC line named. a follower ACKs every second during the transfer too,
+        # to keep its link timeout from firing on a long sync, and those ACKs can only repeat this
+        # offset: the stream bytes past it sit behind the snapshot in the same buffer
+        self.sync_offset = 0
+        # True once an ACK names an offset past sync_offset, which needs the snapshot loaded and a
+        # stream byte read after it; the 1 s heartbeat PING supplies that byte when nothing is written.
+        # an empty write buffer says only that the kernel took the rest, not that it arrived
         self.acked = False
 
 
@@ -93,6 +98,7 @@ class FollowerSet:
         state.last_ack_at = now
         state.ack_offset = self.offset
         state.stream_bytes_queued = 0
+        state.sync_offset = self.offset
         state.acked = False
         conn.replication_state = state
         conn.role = Role.FOLLOWER
@@ -135,9 +141,11 @@ class FollowerSet:
             offset = _non_negative_int(argv[2])
             if offset is None:
                 return resp.encode_error(b"ERR value is not an integer or out of range")
+            # every ACK, mid-transfer ones included, refreshes the link timeout and the reported offset
             state.ack_offset = offset
             state.last_ack_at = now
-            state.acked = True
+            if offset > state.sync_offset:
+                state.acked = True
             return None
         if option == b"listening-port":
             port = _non_negative_int(argv[2])
@@ -167,9 +175,9 @@ class FollowerSet:
                 if now - _state_of(conn).last_ack_at > LINK_TIMEOUT_SECONDS]
 
     def is_syncing(self, conn: Connection) -> bool:
-        # true until the follower's first ACK, and while snapshot bytes are still in the buffer: the
-        # send_bulk INFO reports. the buffer alone empties as soon as the kernel holds the snapshot's
-        # tail, and a follower that dies then has still not received the whole snapshot
+        # true until an ACK past the FULLRESYNC offset, and while snapshot bytes are still in the
+        # buffer: the send_bulk INFO reports. the buffer alone empties as soon as the kernel holds the
+        # snapshot's tail, and a follower that dies then has still not received the whole snapshot
         state = _state_of(conn)
         return not state.acked or len(conn.write_buffer) > state.stream_bytes_queued
 
