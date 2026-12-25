@@ -17,6 +17,8 @@ import struct
 import time
 from collections.abc import Iterable
 
+import pytest
+
 import persistence
 import replication
 import server as server_mod
@@ -346,7 +348,7 @@ def _write_32_mib(server, client, tick=False):
         assert ask(server, client, command(b"SET", b"k%d" % i, VALUE_64K), tick=tick) == b"+OK\r\n"
 
 
-def test_M_001_S7_djzd_a_never_reading_follower_past_the_limit_is_dropped_with_one_warning(caplog):
+def _never_reading_follower_past_the_limit_is_dropped_with_one_warning(caplog, monkeypatch):
     caplog.set_level(logging.WARNING)
     with listening(follower_buffer_limit=1048576) as (server, connect, _listener):
         client = Peer(connect())
@@ -361,8 +363,7 @@ def test_M_001_S7_djzd_a_never_reading_follower_past_the_limit_is_dropped_with_o
         assert info_replication(server, client)[b"connected_slaves"] == b"0"
 
 
-def test_M_001_S7_djzd_a_follower_whose_flush_drains_whole_stays_attached_past_one_oversize_write(
-        caplog, monkeypatch):
+def _follower_whose_flush_drains_whole_stays_attached_past_one_oversize_write(caplog, monkeypatch):
     # the cap is judged after the flush attempt and never at queue time: one 2 MiB SET puts more than
     # the 1 MiB limit into the queue at once, and a socket that takes it all owes nothing afterwards
     caplog.set_level(logging.WARNING)
@@ -387,7 +388,7 @@ def test_M_001_S7_djzd_a_follower_whose_flush_drains_whole_stays_attached_past_o
         assert info_replication(server, client)[b"connected_slaves"] == b"1"
 
 
-def test_M_001_S7_djzd_a_zero_limit_keeps_a_never_reading_follower_with_32_mib_queued(caplog, monkeypatch):
+def _zero_limit_keeps_a_never_reading_follower_with_32_mib_queued(caplog, monkeypatch):
     caplog.set_level(logging.WARNING)
     _patch_link_timeout(monkeypatch, 3600)
     with listening(follower_buffer_limit=0) as (server, connect, _listener):
@@ -409,7 +410,7 @@ def test_M_001_S7_djzd_a_zero_limit_keeps_a_never_reading_follower_with_32_mib_q
 # --- M-001-S8: stale and broken followers ---------------------------------------------------
 
 
-def test_M_001_S8_djzd_a_follower_silent_past_the_link_timeout_is_dropped_with_one_warning(caplog, monkeypatch):
+def _follower_silent_past_the_link_timeout_is_dropped_with_one_warning(caplog, monkeypatch):
     caplog.set_level(logging.WARNING)
     _patch_link_timeout(monkeypatch, 0.3)
     with listening() as (server, connect, _listener):
@@ -426,7 +427,7 @@ def test_M_001_S8_djzd_a_follower_silent_past_the_link_timeout_is_dropped_with_o
         assert info_replication(server, client)[b"connected_slaves"] == b"0"
 
 
-def test_M_001_S8_djzd_a_follower_closing_after_half_the_snapshot_is_dropped_with_one_warning(caplog):
+def _follower_closing_after_half_the_snapshot_is_dropped_with_one_warning(caplog, monkeypatch):
     caplog.set_level(logging.WARNING)
     megabyte = bytes(range(256)) * 4096
     with listening() as (server, connect, _listener):
@@ -451,8 +452,7 @@ def test_M_001_S8_djzd_a_follower_closing_after_half_the_snapshot_is_dropped_wit
         assert info_replication(server, client)[b"connected_slaves"] == b"0"
 
 
-def test_M_001_S8_djzd_a_stale_follower_check_that_raises_logs_one_error_and_ping_still_answers(
-        caplog, monkeypatch):
+def _stale_follower_check_that_raises_logs_one_error_and_ping_still_answers(caplog, monkeypatch):
     caplog.set_level(logging.WARNING)
 
     def broken(self, now):
@@ -471,3 +471,23 @@ def test_M_001_S8_djzd_a_stale_follower_check_that_raises_logs_one_error_and_pin
         pump_until(server, lambda: errors() != [], "the stale follower check's ERROR", [follower], tick=True)
         assert len(errors()) == 1, [r.getMessage() for r in errors()]
         assert ask(server, client, PING, peers=[follower]) == PONG
+
+
+# one test function per scenario id, each case its own parametrised run so a failure still names it
+@pytest.mark.parametrize("case", [
+    _never_reading_follower_past_the_limit_is_dropped_with_one_warning,
+    _follower_whose_flush_drains_whole_stays_attached_past_one_oversize_write,
+    _zero_limit_keeps_a_never_reading_follower_with_32_mib_queued,
+], ids=["never_reading_dropped", "flush_drains_whole_stays", "zero_limit_stays"])
+def test_M_001_S7_djzd_the_follower_buffer_limit_is_judged_after_the_flush(case, caplog, monkeypatch):
+    case(caplog, monkeypatch)
+
+
+@pytest.mark.parametrize("case", [
+    _follower_silent_past_the_link_timeout_is_dropped_with_one_warning,
+    _follower_closing_after_half_the_snapshot_is_dropped_with_one_warning,
+    _stale_follower_check_that_raises_logs_one_error_and_ping_still_answers,
+], ids=["silent_past_link_timeout", "closed_mid_snapshot", "stale_check_raises"])
+def test_M_001_S8_djzd_stale_and_broken_followers_are_dropped_and_a_failing_check_is_contained(
+        case, caplog, monkeypatch):
+    case(caplog, monkeypatch)
