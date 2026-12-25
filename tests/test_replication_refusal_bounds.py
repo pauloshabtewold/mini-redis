@@ -51,3 +51,22 @@ def test_a_batch_of_refused_psyncs_is_bounded_by_the_write_buffer_limit(
         "a batch of refused PSYNCs queued past the limit, so the intercept is skipping the "
         "in-loop check", len(conn.write_buffer))
     assert conn.closed, "the limit was exceeded and the connection was not closed"
+
+
+def test_psync_refusals_keep_their_own_episode_so_a_connection_refusal_still_warns(
+        monkeypatch, caplog):
+    # a client re-sending PSYNC to a full leader inside every episode gap would otherwise hold the
+    # shared episode open forever, and a later --max-connections refusal would go to DEBUG unseen
+    monkeypatch.setattr(replication, "MAX_FOLLOWERS", 0)
+    caplog.set_level(logging.DEBUG)
+    with listening() as (server, connect, _listener):
+        client = Peer(connect())
+        pump(server)
+        client.send(PSYNC)
+        pump_until(server, lambda: len(client.buf) >= len(REFUSAL), "the refusal", [client])
+        server._log_refusal(("192.0.2.1", 4242))
+    warnings = [r.getMessage() for r in caplog.records
+                if r.name == server_mod.logger.name and r.levelno >= logging.WARNING]
+    assert any(m.startswith("refusing follower") for m in warnings), warnings
+    assert any("--max-connections limit" in m for m in warnings), (
+        "the PSYNC refusal's episode muted the first connection refusal", warnings)

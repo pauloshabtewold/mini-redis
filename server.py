@@ -673,6 +673,17 @@ def build_arg_parser() -> argparse.ArgumentParser:
     return parser
 
 
+class _RefusalEpisode:
+    """One run of refusals bounded by REFUSALS_PER_LINE and REFUSAL_EPISODE_GAP_SECONDS."""
+
+    __slots__ = ("count", "last_at")
+
+    def __init__(self) -> None:
+        # refusals so far, counting the one reported, and when the last came
+        self.count = 0
+        self.last_at: float | None = None
+
+
 class Server:
     def __init__(
         self,
@@ -792,9 +803,11 @@ class Server:
         self._total_connections_received = 0
         self._total_commands_processed = 0
         # refusals in this episode, counting the one reported, and when the last came: a gap longer than
-        # REFUSAL_EPISODE_GAP_SECONDS starts the count again
-        self._cap_refusals = 0
-        self._last_refusal_at: float | None = None
+        # REFUSAL_EPISODE_GAP_SECONDS starts the count again. connection refusals and a full descriptor
+        # table share one episode; PSYNC refusals keep their own, so a client re-sending PSYNC to a full
+        # leader inside every gap cannot hold the connection episode open and mute its first WARNING
+        self._capacity_episode = _RefusalEpisode()
+        self._follower_episode = _RefusalEpisode()
         # inbound bytes a stop threw away undispatched, in five shapes: a read buffer, what a half-received
         # command parsed off it, the drain's reads, an unread receive queue, and the accept backlog
         self._discarded_request_bytes = 0
@@ -943,8 +956,9 @@ class Server:
                   "come for %d seconds"
                   % (exc, REFUSALS_PER_LINE, REFUSAL_EPISODE_GAP_SECONDS),
             repeat="%d connections refused so far, the most recent because the descriptor "
-                   "table is full" % (self._cap_refusals + 1,),
-            quiet="could not accept a connection: the descriptor table is full")
+                   "table is full" % (self._capacity_episode.count + 1,),
+            quiet="could not accept a connection: the descriptor table is full",
+            episode=self._capacity_episode)
 
     def _log_refusal(self, addr: tuple[str, int]) -> None:
         # bounded by count: a full report for the first, one short line per REFUSALS_PER_LINE, DEBUG for the
@@ -957,21 +971,23 @@ class Server:
                      REFUSAL_EPISODE_GAP_SECONDS),
             # no address: this line says the refusals are still going, and the first one named who
             repeat="%d connections refused so far at the --max-connections limit of %d"
-                   % (self._cap_refusals + 1, self.max_connections),
-            quiet="refusing %s: at the --max-connections limit" % (addr,))
+                   % (self._capacity_episode.count + 1, self.max_connections),
+            quiet="refusing %s: at the --max-connections limit" % (addr,),
+            episode=self._capacity_episode)
 
-    def _log_capacity_refusal(self, first: str, repeat: str, quiet: str) -> None:
-        # the counting half, shared with _log_exhaustion so two kinds of refusal cannot warn once per arrival
-        # by taking turns: one episode, one counter, one gap, and each caller's own message
+    def _log_capacity_refusal(
+            self, first: str, repeat: str, quiet: str, episode: "_RefusalEpisode") -> None:
+        # the counting half. _log_refusal and _log_exhaustion pass the same episode, so those two kinds of
+        # refusal cannot warn once per arrival by taking turns: one counter, one gap, each caller's message
         now = time.monotonic()
-        if (self._last_refusal_at is not None
-                and now - self._last_refusal_at > REFUSAL_EPISODE_GAP_SECONDS):
-            self._cap_refusals = 0
-        self._last_refusal_at = now
-        self._cap_refusals += 1
-        if self._cap_refusals == 1:
+        if (episode.last_at is not None
+                and now - episode.last_at > REFUSAL_EPISODE_GAP_SECONDS):
+            episode.count = 0
+        episode.last_at = now
+        episode.count += 1
+        if episode.count == 1:
             logger.warning("%s", first)
-        elif self._cap_refusals % REFUSALS_PER_LINE == 0:
+        elif episode.count % REFUSALS_PER_LINE == 0:
             logger.warning("%s", repeat)
         else:
             logger.debug("%s", quiet)
@@ -1129,7 +1145,7 @@ class Server:
                 if intercepted is _STOP_BATCH:
                     return
                 # an arm of the chain and not a continue, so an intercepted reply reaches the size check below
-                # too: pipelined PSYNC refusals queued 378,000 bytes past a 100-byte limit
+                # too: with a continue, 200 pipelined PSYNC refusals queued 8,400 bytes against a 100-byte limit
                 if intercepted:
                     pass
                 # inside the per-command loop, like --write-buffer-limit: one recv carries a batch, so a
@@ -1190,16 +1206,18 @@ class Server:
             if self._followers.full:
                 # refused before the encode, so a refusal costs no snapshot; the connection stays a client
                 # and nothing streams to it, so a command pipelined behind the error is answered as usual.
-                # counted like a connection refusal: any client may send PSYNC, thousands to one recv
+                # bounded like a connection refusal, in an episode of its own: any client may send PSYNC,
+                # thousands to one recv
                 self._log_capacity_refusal(
                     first="refusing follower %s: %d followers already attached; further refusals are "
                           "logged at DEBUG, with a count every %d, until none has come for %d seconds"
                           % (conn.addr, replication.MAX_FOLLOWERS, REFUSALS_PER_LINE,
                              REFUSAL_EPISODE_GAP_SECONDS),
-                    repeat="%d refused so far, the most recent a PSYNC with %d followers already attached"
-                           % (self._cap_refusals + 1, replication.MAX_FOLLOWERS),
+                    repeat="%d followers refused so far with %d already attached"
+                           % (self._follower_episode.count + 1, replication.MAX_FOLLOWERS),
                     quiet="refusing follower %s: %d followers already attached"
-                          % (conn.addr, replication.MAX_FOLLOWERS))
+                          % (conn.addr, replication.MAX_FOLLOWERS),
+                    episode=self._follower_episode)
                 conn.queue(resp.encode_error(_MAX_FOLLOWERS_REACHED % replication.MAX_FOLLOWERS))
                 return True
             self._attach_follower(conn)
