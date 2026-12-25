@@ -113,6 +113,9 @@ _FLAGS_THAT_REACH_THE_SERVER = [
     (("--host", "localhost"), "host", "localhost"),
     # 1 MiB and not the 256 MiB default, so a main() that dropped the keyword cannot pass this case
     (("--follower-buffer-limit", "1048576"), "follower_buffer_limit", 1048576),
+    # M-002-S10-djzd: port 1 on the loopback address, and run() is stubbed, so nothing ever dials it;
+    # the string as given, because the constructor validates the same HOST:PORT spelling the flag takes
+    (("--replicaof", "127.0.0.1:1"), "replicaof", "127.0.0.1:1"),
 ]
 
 
@@ -538,10 +541,10 @@ def test_every_flag_that_takes_a_value_states_its_default_in_help():
     assert wrong == [], (
         "every flag that takes a value has to say, in --help, what it is if you leave it off, "
         "and name the figure the parser actually uses", wrong)
-    # 17 since --follower-buffer-limit joined the sixteen that came before it
-    assert checked == 17, (
+    # M-002-S10-djzd: 18 since --replicaof joined the seventeen that --follower-buffer-limit made
+    assert checked == 18, (
         "the count is pinned so that a flag dropped from the parser cannot leave this test "
-        "passing over sixteen", checked)
+        "passing over seventeen", checked)
 
 
 def test_the_unit_renderings_beside_a_default_are_the_right_unit():
@@ -583,3 +586,20 @@ def test_M_001_S9_djzd_a_negative_follower_buffer_limit_is_refused_at_both_doors
         assert server.follower_buffer_limit == 268435456
     finally:
         server._loop.close()
+
+
+# M-002-S10-djzd
+def test_M_002_S10_djzd_replicaof_takes_a_value_whose_help_says_none_runs_a_leader_and_the_count_is_18():
+    # the pin above counts flags and this names the one that moved it: a parser that gained some other
+    # value flag instead of --replicaof would also count 18 and still leave a follower impossible to start
+    import argparse
+    parser = build_arg_parser()
+    action = next((a for a in parser._actions if "--replicaof" in a.option_strings), None)
+    assert action is not None, "the parser defines no --replicaof"
+    assert action.default is None, action.default
+    assert action.nargs != 0 and action.const is None, "--replicaof has to take a HOST:PORT value"
+    assert " ".join(action.help.split()).endswith(
+        "the default is None, which runs this server as a leader"), action.help
+    value_flags = [a for a in parser._actions
+                   if not isinstance(a, argparse._HelpAction) and a.nargs != 0 and a.const is None]
+    assert len(value_flags) == 18, [a.option_strings for a in value_flags]

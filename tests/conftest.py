@@ -116,7 +116,7 @@ def _bound_this_port(proc, port, deadline):
     return False
 
 
-def launch_server(snapshot_path, extra_args=(), attempts=5):
+def launch_server(snapshot_path, extra_args=(), attempts=5, port=None, stderr=None):
     """Start `server.py` on a port this process holds, and return `(proc, port)`.
 
     The launch site for every test that needs a real `server.py` on a port picked ahead
@@ -145,16 +145,24 @@ def launch_server(snapshot_path, extra_args=(), attempts=5):
     Everything here is bounded: five attempts, each with its own five-second deadline that
     holds on every path through the read, so a server that says nothing, says half a line,
     or says the wrong thing costs one attempt rather than the run.
+
+    `port`, when given, is used on every attempt instead of `free_port()`: it exists so a
+    leader can be relaunched on the port its followers point at, which a fresh number
+    would leave them dialling forever. `stderr` is handed to `Popen` as given, and the
+    default of None keeps today's inherited stderr: it exists so a test can read the
+    server's WARNING lines from a file it opened, which an inherited stream never lets it.
     """
     for _ in range(attempts):
-        port = free_port()
+        # a fixed port is retried as it stands: a relaunch has no other number its followers would find
+        chosen = free_port() if port is None else port
         proc = subprocess.Popen(
-            [sys.executable, str(REPO_ROOT / "server.py"), "--port", str(port),
+            [sys.executable, str(REPO_ROOT / "server.py"), "--port", str(chosen),
              "--snapshot-path", str(snapshot_path), *extra_args],
             stdout=subprocess.PIPE,
+            stderr=stderr,
         )
-        if _bound_this_port(proc, port, time.monotonic() + 5):
-            return proc, port
+        if _bound_this_port(proc, chosen, time.monotonic() + 5):
+            return proc, chosen
         stop_server(proc)
     # the reason is not knowable here -- a port taken, a server dead before it bound, one too slow -- so
     # the message says what was observed; an earlier wording blamed a taken port even when none had been
