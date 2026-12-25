@@ -1267,11 +1267,12 @@ class Server:
         # after the send, so the backlog is what the kernel refused, and before any client rule: the
         # snapshot alone can pass --write-buffer-limit, and pausing reads would starve the ACKs
         limit = self.follower_buffer_limit
-        if limit and self._followers.backlog(conn) > limit:
+        backlog = self._followers.backlog(conn)
+        if limit and backlog > limit:
             logger.warning(
                 "dropping follower %s: %d bytes of unsent replication stream exceeds the "
                 "--follower-buffer-limit of %d bytes; it will reconnect and full-resync",
-                conn.addr, self._followers.backlog(conn), limit)
+                conn.addr, backlog, limit)
             self._close(conn)
             return
         self._loop.set_write_interest(conn, bool(conn.write_buffer))
