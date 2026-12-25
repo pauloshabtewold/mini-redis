@@ -181,7 +181,7 @@ def stack():
 # --- M-002-S3: a follower is read-only to clients --------------------------------------------
 
 
-def test_M_002_S3_djzd_set_and_flushall_get_the_exact_readonly_error_and_the_keyspace_is_unchanged(stack):
+def _s3_readonly(stack, caplog, monkeypatch, capsys):
     f = Follower(stack)
     f.server._start_replication(f.own_port)
     full_sync(f.server, f.fake, f.client, f.own_port, snapshot_of((b"k", b"v"), (b"j", b"w")))
@@ -198,7 +198,7 @@ def test_M_002_S3_djzd_set_and_flushall_get_the_exact_readonly_error_and_the_key
     assert keys.startswith(b"*2\r\n") and b"$1\r\nk\r\n" in keys and b"$1\r\nj\r\n" in keys, keys
 
 
-def test_M_002_S3_djzd_psync_from_a_client_is_refused_naming_chained_replication_and_attaches_nothing(stack):
+def _s3_psync_refused(stack, caplog, monkeypatch, capsys):
     f = Follower(stack)
     f.server._start_replication(f.own_port)
     full_sync(f.server, f.fake, f.client, f.own_port, snapshot_of((b"k", b"v")))
@@ -215,7 +215,7 @@ def test_M_002_S3_djzd_psync_from_a_client_is_refused_naming_chained_replication
     assert info_replication(f.server, f.client, f.fake)[b"connected_slaves"] == b"0"
 
 
-def test_M_002_S3_djzd_hello_reports_role_replica_and_info_replication_has_the_follower_fields(stack):
+def _s3_hello_and_info(stack, caplog, monkeypatch, capsys):
     f = Follower(stack)
     f.server._start_replication(f.own_port)
     peer = full_sync(f.server, f.fake, f.client, f.own_port, snapshot_of((b"k", b"v")))
@@ -241,6 +241,19 @@ def test_M_002_S3_djzd_hello_reports_role_replica_and_info_replication_has_the_f
     assert fields[b"slave_repl_offset"] == b"29", fields
     assert fields[b"connected_slaves"] == b"0", fields
     assert int(fields[b"master_last_io_seconds_ago"]) >= 0, fields
+
+
+_S3_CASES = {
+    "readonly": _s3_readonly,
+    "psync-refused": _s3_psync_refused,
+    "hello-and-info": _s3_hello_and_info,
+}
+
+
+@pytest.mark.parametrize("case", list(_S3_CASES))
+def test_M_002_S3_djzd_a_follower_refuses_writes_and_psync_and_reports_itself_a_replica(
+        case, stack, caplog, monkeypatch, capsys):
+    _S3_CASES[case](stack, caplog, monkeypatch, capsys)
 
 
 # --- M-002-S4: deadlines are the leader's to enforce ------------------------------------------
@@ -298,7 +311,7 @@ def _second_psync_after_a_bad_snapshot(stack, send_bad):
     assert info_replication(f.server, f.client, f.fake)[b"master_link_status"] == b"down"
 
 
-def test_M_002_S7_djzd_a_snapshot_cut_off_halfway_is_not_installed_and_psync_is_sent_again(stack):
+def _s7_truncated_snapshot(stack, caplog, monkeypatch, capsys):
     def send_half_and_close(peer, blob):
         peer.send(b"+OK\r\n+FULLRESYNC %s 0\r\n$%d\r\n" % (REPLID, len(blob)) + blob[:len(blob) // 2])
         peer.sock.close()
@@ -306,7 +319,7 @@ def test_M_002_S7_djzd_a_snapshot_cut_off_halfway_is_not_installed_and_psync_is_
     _second_psync_after_a_bad_snapshot(stack, send_half_and_close)
 
 
-def test_M_002_S7_djzd_a_snapshot_with_a_bad_checksum_is_not_installed_and_psync_is_sent_again(stack):
+def _s7_bad_checksum(stack, caplog, monkeypatch, capsys):
     def send_with_flipped_checksum(peer, blob):
         bad = bytearray(blob)
         bad[-1] ^= 0xFF
@@ -320,8 +333,7 @@ def test_M_002_S7_djzd_a_snapshot_with_a_bad_checksum_is_not_installed_and_psync
     _second_psync_after_a_bad_snapshot(stack, send_with_flipped_checksum)
 
 
-def test_M_002_S7_djzd_a_streamed_incr_on_a_non_integer_logs_one_warning_with_its_offset_and_the_link_stays_up(
-        stack, caplog):
+def _s7_failing_stream_command(stack, caplog, monkeypatch, capsys):
     caplog.set_level(logging.WARNING)
     f = Follower(stack)
     f.server._start_replication(f.own_port)
@@ -343,13 +355,23 @@ def test_M_002_S7_djzd_a_streamed_incr_on_a_non_integer_logs_one_warning_with_it
     assert info_replication(f.server, f.client, f.fake)[b"master_link_status"] == b"up"
 
 
+_S7_CASES = {
+    "truncated-snapshot": _s7_truncated_snapshot,
+    "bad-checksum": _s7_bad_checksum,
+    "failing-stream-command": _s7_failing_stream_command,
+}
+
+
+@pytest.mark.parametrize("case", list(_S7_CASES))
+def test_M_002_S7_djzd_a_bad_snapshot_is_never_installed_and_a_failing_stream_command_is_logged(
+        case, stack, caplog, monkeypatch, capsys):
+    _S7_CASES[case](stack, caplog, monkeypatch, capsys)
+
+
 # --- M-002-S8: a bad --replicaof, an unresolvable host, a connect that raises -----------------
 
 
-@pytest.mark.parametrize("value", ["127.0.0.1", "127.0.0.1:0", "127.0.0.1:70000", ":6379"],
-                         ids=["no-port", "port-0", "port-70000", "empty-host"])
-def test_M_002_S8_djzd_a_bad_replicaof_is_refused_by_the_parser_with_exit_2_and_by_the_constructor(
-        value, capsys):
+def _s8_bad_replicaof_refused(value, capsys):
     with pytest.raises(SystemExit) as exit_info:
         build_arg_parser().parse_args(["--replicaof", value])
     assert exit_info.value.code == 2, exit_info.value.code
@@ -361,13 +383,18 @@ def test_M_002_S8_djzd_a_bad_replicaof_is_refused_by_the_parser_with_exit_2_and_
     assert "replicaof" in str(refusal.value), str(refusal.value)
 
 
-def test_M_002_S8_djzd_a_good_replicaof_parses(capsys):
+def _bad_replicaof(value):
+    def case(stack, caplog, monkeypatch, capsys):
+        _s8_bad_replicaof_refused(value, capsys)
+    return case
+
+
+def _s8_good_replicaof_parses(stack, caplog, monkeypatch, capsys):
     # the control for the refusals above: the same parser takes a HOST:PORT it should
     assert build_arg_parser().parse_args(["--replicaof", "127.0.0.1:6379"]).replicaof is not None
 
 
-def test_M_002_S8_djzd_an_unresolvable_host_logs_one_warning_for_the_episode_no_error_and_keeps_retrying(
-        stack, caplog, monkeypatch):
+def _s8_unresolvable_host(stack, caplog, monkeypatch, capsys):
     caplog.set_level(logging.DEBUG)
     lookups = []
     real = socket.getaddrinfo
@@ -393,8 +420,7 @@ def test_M_002_S8_djzd_an_unresolvable_host_logs_one_warning_for_the_episode_no_
     assert ask(f.server, f.client, command(b"GET", b"k"), f.fake) == b"$1\r\nv\r\n"
 
 
-def test_M_002_S8_djzd_a_connect_raising_emfile_logs_leader_link_connect_then_leader_link_tick_and_get_answers(
-        stack, caplog, monkeypatch):
+def _s8_connect_raises_emfile(stack, caplog, monkeypatch, capsys):
     caplog.set_level(logging.WARNING)
     f = Follower(stack)
     f.server._store.write(b"k", b"v", keep_ttl=False)
@@ -425,3 +451,20 @@ def test_M_002_S8_djzd_a_connect_raising_emfile_logs_leader_link_connect_then_le
     assert len(errors_naming("leader link tick")) == 1, [r.getMessage() for r in caplog.records]
     assert len(attempts) >= 2, "the tick logged an ERROR without retrying the connect"
     assert ask(f.server, f.client, command(b"GET", b"k"), f.fake) == b"$1\r\nv\r\n"
+
+
+_S8_CASES = {
+    "no-port": _bad_replicaof("127.0.0.1"),
+    "port-0": _bad_replicaof("127.0.0.1:0"),
+    "port-70000": _bad_replicaof("127.0.0.1:70000"),
+    "empty-host": _bad_replicaof(":6379"),
+    "good-replicaof-parses": _s8_good_replicaof_parses,
+    "unresolvable-host": _s8_unresolvable_host,
+    "connect-raises-emfile": _s8_connect_raises_emfile,
+}
+
+
+@pytest.mark.parametrize("case", list(_S8_CASES))
+def test_M_002_S8_djzd_a_bad_replicaof_an_unresolvable_host_and_a_raising_connect_are_each_contained(
+        case, stack, caplog, monkeypatch, capsys):
+    _S8_CASES[case](stack, caplog, monkeypatch, capsys)

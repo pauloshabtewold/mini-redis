@@ -228,7 +228,7 @@ def test_M_002_S2_djzd_every_write_command_reaches_two_followers_and_their_offse
 # --- M-002-S5: reconnects after a follower or the leader goes away ---------------------------
 
 
-def test_M_002_S5_djzd_a_follower_sigkilled_while_writes_continue_catches_up_when_relaunched(fleet):
+def _s5_follower_killed_and_relaunched(fleet):
     _lproc, lport, leader = fleet.start()
     fproc, _fport, follower = fleet.follower(lport)
     link_up(follower)
@@ -247,7 +247,7 @@ def test_M_002_S5_djzd_a_follower_sigkilled_while_writes_continue_catches_up_whe
     assert_same_dump(leader, relaunched)
 
 
-def test_M_002_S5_djzd_a_leader_relaunched_on_its_port_is_reconnected_to_within_the_capped_backoff(fleet):
+def _s5_leader_relaunched_on_its_port(fleet):
     lproc, lport, leader = fleet.start(name="leader")
     leader.set("kept", "1", ex=600)
     _fproc, fport, follower = fleet.follower(lport)
@@ -277,6 +277,17 @@ def test_M_002_S5_djzd_a_leader_relaunched_on_its_port_is_reconnected_to_within_
     caught_up(leader_again, [(follower, fport)])
     assert sorted(dump(leader_again)) == [b"after", b"kept"]
     assert_same_dump(leader_again, follower)
+
+
+_S5_CASES = {
+    "follower-killed-and-relaunched": _s5_follower_killed_and_relaunched,
+    "leader-relaunched-on-its-port": _s5_leader_relaunched_on_its_port,
+}
+
+
+@pytest.mark.parametrize("case", list(_S5_CASES))
+def test_M_002_S5_djzd_a_follower_reconnects_after_it_or_its_leader_is_relaunched(case, fleet):
+    _S5_CASES[case](fleet)
 
 
 # --- M-002-S6: a follower that dies mid-snapshot --------------------------------------------
