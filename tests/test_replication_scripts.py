@@ -311,6 +311,9 @@ def test_M_003_S1_djzd_compose_file_and_live_run_script_are_well_formed():
         assert re.search(r"(?m)^\s+%s:\s*$" % service, text), "no %s service" % service
     for port in (7001, 7002, 7003):
         assert re.search(r"127\.0\.0\.1:%d:\d+" % port, text), "port %d not published on 127.0.0.1" % port
+    # the block-form check kept beside the quoted one: it is the one that sees an unquoted `- 6380:6379`
+    published = re.findall(r"""(?m)^\s*-\s*["']?([^"'\s]+:\d+)["']?\s*$""", text)
+    assert all(p.startswith("127.0.0.1:") for p in published if re.fullmatch(r"[\d.:]+", p)), published
     _assert_ports_only_on_loopback(text)
     assert len(re.findall(r"--replicaof\W+leader:6379", text)) == 2, "both followers replicate leader:6379"
     assert len(re.findall(r"--snapshot-path\W+/data/dump\.mrdb", text)) == 3

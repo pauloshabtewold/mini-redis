@@ -16,9 +16,10 @@ import pytest
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 CI_YML = REPO_ROOT / ".github" / "workflows" / "ci.yml"
 
-if not CI_YML.is_file():
-    pytest.skip("no %s here (the sdist ships no .github)" % CI_YML.relative_to(REPO_ROOT),
-                allow_module_level=True)
+# keyed on the directory and not the file, so a checkout whose ci.yml was renamed or deleted fails
+# below rather than skipping every check unseen
+if not (REPO_ROOT / ".github").is_dir():
+    pytest.skip("no .github here (the sdist ships none)", allow_module_level=True)
 
 USES = re.compile(r"^\s*(?:-\s+)?uses:\s*(?P<ref>\S+)")
 SHA_PINNED = re.compile(r"[\w.-]+/[\w./-]+@[0-9a-f]{40}")
