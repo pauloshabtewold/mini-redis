@@ -13,7 +13,8 @@ license-files = ["LICENSE"]
 dependencies = []
 
 [project.optional-dependencies]
-dev = ["pytest", "pytest-timeout", "redis>=5,<9"]
+# below 8.2: from 8.2.0 the default client connects here, so the NOPROTO test has nothing to observe
+dev = ["pytest", "pytest-timeout", "redis>=5,<8.2"]
 profile = ["py-spy"]
 # the sdist path MANIFEST.in exists for. a group of its own rather than a line in dev, because it
 # is needed to build a distribution and not to run the suite, and it is here at all because

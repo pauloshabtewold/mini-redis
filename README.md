@@ -237,8 +237,8 @@ bounds how many budgets exist at once, not how often a client may open one. A cl
 library's handshake spends the budget too: `redis-py` opens with two `CLIENT SETINFO`
 commands, which this server answers `unknown command`, so `--rate-limit N` leaves it N − 2.
 
-**Client libraries.** `redis-py` needs `protocol=2`; the default constructor sends
-`HELLO 3` and this server answers `NOPROTO`. `.incr()` and `.decr()` send `INCRBY`/`DECRBY`,
+**Client libraries.** `redis-py` below 8.2 needs `protocol=2`; the default constructor sends
+`HELLO 3` and this server answers `NOPROTO`. From 8.2.0 the default constructor connects. `.incr()` and `.decr()` send `INCRBY`/`DECRBY`,
 which are not implemented — `execute_command("INCR", k)` reaches it. `pipeline()` defaults
 to `transaction=True` and fails on `EXEC`; `pipeline(transaction=False)` works.
 `redis-cli` works for ordinary commands and `--pipe`, `-x`, `-r`, `--no-raw`, `--stat` and
