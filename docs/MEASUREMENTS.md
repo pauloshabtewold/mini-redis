@@ -120,6 +120,10 @@ time is mostly the pacing the script puts on every write after follower2 restart
 condition is the three equal digests, the has-TTL count of 5000 on each, and equal `DBSIZE`.
 The first cold-cache live run failed at the image build, before any write; `0eb0160` builds the
 image once before `compose up`, and the published run is the cold-cache run after that fix.
+The bench and live-run captures were taken at `15ab7bb` and `0eb0160`. The later commit
+`a169fa3` changes only when the leader labels a follower `online` and adds the drop of a
+follower that sends a malformed `REPLCONF`, with the data path unchanged; the `INFO` captures
+were retaken at `a169fa3`.
 
 The replication captures, every raw sample, every `redis-benchmark` output, the `INFO`
 transcripts and the live run's transcript, are kept with the project's working records outside

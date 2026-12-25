@@ -302,7 +302,7 @@ Three servers on one machine:
 .venv/bin/python server.py --port 7102 --snapshot-path follower2.mrdb --replicaof 127.0.0.1:7100
 ```
 
-What came back from those three, kept as `info-capture-20261225T103036Z`, with each command
+What came back from those three, kept as `info-capture-20261225T114459Z`, with each command
 on the line after `>`. The two `INFO` reads came two and a half seconds after the refused
 write, so both followers had sent an acknowledgement by then:
 
@@ -320,7 +320,7 @@ write, so both followers had sent an acknowledgement by then:
   connected_slaves:2
   slave0:ip=127.0.0.1,port=7101,state=online,offset=45,lag=0
   slave1:ip=127.0.0.1,port=7102,state=online,offset=59,lag=0
-  master_replid:ef9819ababc4f527908be2219c6d9840915076b7
+  master_replid:881bc5f608094e28acd280a15881ab635d03cb70
   master_repl_offset:59
 
   > redis-cli -p 7101 INFO replication
@@ -333,7 +333,7 @@ write, so both followers had sent an acknowledgement by then:
   master_sync_in_progress:0
   slave_repl_offset:59
   connected_slaves:0
-  master_replid:ef9819ababc4f527908be2219c6d9840915076b7
+  master_replid:881bc5f608094e28acd280a15881ab635d03cb70
   master_repl_offset:59
   ```
 
@@ -347,8 +347,8 @@ for that follower are still queued on the leader, and until the follower acknowl
 offset, after the last of them has left; it reads `online` after. In the transcript `slave0` had applied all 59 bytes,
 as its own `slave_repl_offset` shows, but its last acknowledgement named 45: the 14 bytes
 between are the leader's once-a-second `PING`, not a write. Read within a second of the
-followers linking, the same
-two lines said `state=send_bulk,offset=0` (`info-capture-20261225T103017Z`). On a follower,
+followers linking, the same two lines said `state=online,offset=0,lag=0` while
+`master_repl_offset` was 31 (`info-capture-early-20261225T114456Z`). On a follower,
 `master_link_status` is `up` while the stream is flowing and `slave_repl_offset` is how far
 into it this follower has applied.
 
