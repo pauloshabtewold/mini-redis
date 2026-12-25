@@ -1018,6 +1018,12 @@ class Server:
                 # dispatching can trip --write-buffer-limit and close the connection, and an
                 # error queued after that is a reply nobody reads
                 return
+            if conn.role is Role.FOLLOWER:
+                # a follower's write buffer is the replication stream, so an error reply queued there
+                # would reach it as a stream byte; it is dropped with one line naming why instead
+                logger.warning("dropping follower %s: protocol error", conn.addr)
+                self._close(conn)
+                return
             # exc.message is already the RESP body, and delivery is best-effort: the
             # connection closes next, so a short send drops a tail already lost
             conn.queue(resp.encode_error(exc.message))

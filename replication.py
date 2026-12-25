@@ -26,7 +26,7 @@ import persistence
 import resp
 from connection import Connection, ReplicationState, Role
 
-# module constants and not flags: nothing in the brief asks to tune them, and a test can monkeypatch
+# module constants and not flags: no deployment needs to tune them, and a test can monkeypatch
 # a constant where a flag would add a pinned count, a coverage case and a README row
 ACK_INTERVAL_SECONDS = 1
 HEARTBEAT_INTERVAL_SECONDS = 1
@@ -62,6 +62,9 @@ class FollowerState:
         # when it attached rather than never
         self.last_ack_at = now
         self.stream_bytes_queued = 0
+        # False until the first REPLCONF ACK after PSYNC: a follower ACKs only once it has loaded the
+        # snapshot, and an empty write buffer says only that the kernel took the rest, not that it arrived
+        self.acked = False
 
 
 class FollowerSet:
@@ -90,6 +93,7 @@ class FollowerSet:
         state.last_ack_at = now
         state.ack_offset = self.offset
         state.stream_bytes_queued = 0
+        state.acked = False
         conn.replication_state = state
         conn.role = Role.FOLLOWER
         if not self._followers:
@@ -133,6 +137,7 @@ class FollowerSet:
                 return resp.encode_error(b"ERR value is not an integer or out of range")
             state.ack_offset = offset
             state.last_ack_at = now
+            state.acked = True
             return None
         if option == b"listening-port":
             port = _non_negative_int(argv[2])
@@ -162,8 +167,11 @@ class FollowerSet:
                 if now - _state_of(conn).last_ack_at > LINK_TIMEOUT_SECONDS]
 
     def is_syncing(self, conn: Connection) -> bool:
-        # true while snapshot bytes are still in the buffer, which is the send_bulk INFO reports
-        return len(conn.write_buffer) > _state_of(conn).stream_bytes_queued
+        # true until the follower's first ACK, and while snapshot bytes are still in the buffer: the
+        # send_bulk INFO reports. the buffer alone empties as soon as the kernel holds the snapshot's
+        # tail, and a follower that dies then has still not received the whole snapshot
+        state = _state_of(conn)
+        return not state.acked or len(conn.write_buffer) > state.stream_bytes_queued
 
     def info_lines(self, now: float) -> list[bytes]:
         # Redis's field names, so redis-cli and redis-py parse them: slaveN's offset against

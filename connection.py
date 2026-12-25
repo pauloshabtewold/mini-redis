@@ -21,6 +21,7 @@ class ReplicationState(Protocol):
     ack_offset: int
     last_ack_at: float
     stream_bytes_queued: int
+    acked: bool
 
 
 # One recv() per readable event, never a loop

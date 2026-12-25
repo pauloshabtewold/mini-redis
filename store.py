@@ -61,8 +61,8 @@ class ExpiryMode(enum.StrEnum):
 
 class Store:
     def __init__(self) -> None:
-        # EXPIRE by default so a leader, and every caller that never sets it, runs the one
-        # code path this store had before followers existed
+        # EXPIRE by default because a leader is the one that decides expiry: lookup removes an
+        # expired key and queues the DEL that its followers replay
         self.expiry_mode = ExpiryMode.EXPIRE
         self._data: dict[bytes, object] = {}
         self._expiry: dict[bytes, int] = {}
