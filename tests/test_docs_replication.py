@@ -3,7 +3,8 @@
 Everything here reads files that ship in the source distribution, so the module passes or fails
 the same way in a checkout and in the unpacked sdist the CI package job runs it from. The checks
 that need a git checkout, the network or the kept captures under ~/code/cos/proofs live in
-tests/local_docs_replication_checks.py, which is run by path.
+tests/local_docs_replication_checks.py, which is run by path. The check_ functions here are
+that module's, called by its front-page and figures tests, so they are not collected on their own.
 """
 
 import pathlib
@@ -112,8 +113,8 @@ def readme_links(text):
     return links
 
 
-# M-004-S1-djzd
-def test_M_004_S1_djzd_replication_blocks_carry_no_front_page_anchor():
+# the front-page scenario's README checks, run by its one test in tests/local_docs_replication_checks.py
+def check_replication_blocks_carry_no_front_page_anchor():
     text = _read(README)
     section = readme_replication_section()
     blocks = [body for _lang, body in FENCE.findall(section)]
@@ -134,8 +135,7 @@ def test_M_004_S1_djzd_replication_blocks_carry_no_front_page_anchor():
                 break
 
 
-# M-004-S1-djzd
-def test_M_004_S1_djzd_replication_quickstart_starts_three_servers_with_replicaof():
+def check_replication_quickstart_starts_three_servers_with_replicaof():
     section = readme_replication_section()
     commands = [line for _lang, body in FENCE.findall(section) for line in body.splitlines()
                 if "server.py" in line]
@@ -147,8 +147,8 @@ def test_M_004_S1_djzd_replication_quickstart_starts_three_servers_with_replicao
         "the Replication section carries no INFO replication transcript")
 
 
-# M-004-S2-djzd
-def test_M_004_S2_djzd_readme_publishes_each_replication_figure_with_run_count_and_host():
+# the figures scenario's README and MEASUREMENTS checks, run by its one test in tests/local_docs_replication_checks.py
+def check_readme_publishes_each_replication_figure_with_run_count_and_host():
     section = readme_replication_section()
     figures = figures_in(section)
     assert figures, "the Replication section publishes no measured figure"
@@ -163,8 +163,7 @@ def test_M_004_S2_djzd_readme_publishes_each_replication_figure_with_run_count_a
         assert HOST.search(block), "a published replication figure names no host:\n%s" % block
 
 
-# M-004-S2-djzd
-def test_M_004_S2_djzd_measurements_has_a_method_entry_for_each_and_carries_no_figure():
+def check_measurements_has_a_method_entry_for_each_and_carries_no_figure():
     text = _read(MEASUREMENTS)
     entries = _subsections(text, level=3)
     published = {"%s %s" % (value, unit) for value, unit in figures_in(readme_replication_section())}

@@ -21,6 +21,10 @@ from tests.test_docs_replication import (
     RUN_COUNT,
     THROUGHPUT_UNITS,
     TIME_UNITS,
+    check_measurements_has_a_method_entry_for_each_and_carries_no_figure,
+    check_readme_publishes_each_replication_figure_with_run_count_and_host,
+    check_replication_blocks_carry_no_front_page_anchor,
+    check_replication_quickstart_starts_three_servers_with_replicaof,
     figures_in,
     readme_links,
     readme_replication_section,
@@ -71,10 +75,14 @@ def test_M_004_S1_djzd_check_the_front_page_exits_0():
     assert "FRONT PAGE CLEAN" in result.stdout
     # and the page it passed on is the one with the Replication section
     assert readme_replication_section()
+    check_replication_blocks_carry_no_front_page_anchor()
+    check_replication_quickstart_starts_three_servers_with_replicaof()
 
 
 # M-004-S2-djzd
 def test_M_004_S2_djzd_every_readme_replication_figure_traces_to_a_kept_capture():
+    check_readme_publishes_each_replication_figure_with_run_count_and_host()
+    check_measurements_has_a_method_entry_for_each_and_carries_no_figure()
     section = readme_replication_section()
     figures = figures_in(section)
     assert figures, "the Replication section publishes no measured figure"
