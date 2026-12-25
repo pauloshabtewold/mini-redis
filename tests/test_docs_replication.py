@@ -37,14 +37,22 @@ def _read(path):
     return path.read_text()
 
 
+def _is_fence_marker(line):
+    """True for a line opening or closing a fenced code block (``` or ~~~)."""
+    return line.strip().startswith(("```", "~~~"))
+
+
 def _section(text, heading_pattern, level=2):
     """The body under the first heading of `level` matching `heading_pattern`, up to the next
     heading of that level or higher; None when no heading matches."""
     marks = "#" * level
     lines = text.splitlines()
     start = None
+    in_fence = False
     for i, line in enumerate(lines):
-        m = re.match(r"^(#{1,%d}) (.+)$" % level, line)
+        if _is_fence_marker(line):
+            in_fence = not in_fence
+        m = None if in_fence else re.match(r"^(#{1,%d}) (.+)$" % level, line)
         if start is None:
             if m and m.group(1) == marks and re.search(heading_pattern, m.group(2), re.IGNORECASE):
                 start = i + 1
@@ -58,8 +66,11 @@ def _subsections(text, level=3):
     out = []
     current = None
     body = []
+    in_fence = False
     for line in text.splitlines():
-        m = re.match(r"^(#{1,%d}) (.+)$" % level, line)
+        if _is_fence_marker(line):
+            in_fence = not in_fence
+        m = None if in_fence else re.match(r"^(#{1,%d}) (.+)$" % level, line)
         if m:
             if current is not None:
                 out.append((current, "\n".join(body)))
@@ -255,3 +266,29 @@ def test_M_004_S4_djzd_replication_doc_states_both_crash_losses_and_the_sigterm_
             ("a clean SIGTERM stop saves first", r"sigterm[^.]*saves?|saves?[^.]*sigterm"),
             ("no automatic failover", r"\bno\b[^.]{0,80}failover")):
         assert re.search(pattern, flat), "docs/REPLICATION.md does not state %s" % what
+
+
+def test_section_helpers_ignore_headings_inside_code_fences():
+    text = "\n".join([
+        "# Title",
+        "## Real",
+        "intro",
+        "```sh",
+        "## Fake",
+        "### Fake sub",
+        "```",
+        "### Real sub",
+        "after",
+        "## Next",
+        "tail",
+    ])
+    real = _section(text, r"^Real$")
+    assert real is not None
+    assert "## Fake" in real and "### Fake sub" in real
+    assert "after" in real and "tail" not in real
+    assert _section(text, r"^Fake$") is None
+    subs = _subsections(real)
+    headings = [heading for heading, _ in subs]
+    assert "Fake sub" not in headings
+    assert headings == ["Real sub"]
+    assert subs[0][1] == "after"
