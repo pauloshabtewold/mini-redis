@@ -66,7 +66,8 @@ interval narrows it and costs a save pause more often.
 
 A follower that stops reading is dropped once its unsent stream passes
 `--follower-buffer-limit` (256 MiB by default), and one that sends no `ACK` for ten seconds is
-dropped too. Either reconnects with a doubling backoff and full-resyncs; the leader never waits.
+dropped too, or for a minute while it has not yet acknowledged its snapshot, since a follower
+cannot send one while it loads. Either reconnects with a doubling backoff and full-resyncs; the leader never waits.
 
 ## What I would build next
 
