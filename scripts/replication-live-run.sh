@@ -21,7 +21,7 @@
 #
 # Exit status: 0 when all of that holds; 1 naming the server whose digest, has-TTL count or size
 # differs, or naming follower2 when it was not up before the last write; 2 with `blocked:` when
-# docker or compose is missing. The transcript is tee'd to PROOF_DIR (default replication-proof/
+# docker or compose is missing or the docker daemon does not answer. The transcript is tee'd to PROOF_DIR (default replication-proof/
 # in the repository). Containers and volumes are removed on every way out.
 set -u
 
@@ -38,6 +38,12 @@ if ! command -v docker >/dev/null 2>&1; then
 fi
 if ! docker compose version >/dev/null 2>&1; then
     echo "blocked: docker compose is not available, so the live run cannot start its containers"
+    exit 2
+fi
+# `docker compose version` answers without a daemon, so a stopped VM would otherwise surface as a
+# failed `compose up`, exit 1, and read as a failed proof rather than one that could not run
+if ! docker info >/dev/null 2>&1; then
+    echo "blocked: the docker daemon is not reachable (docker info failed), so the live run cannot start its containers"
     exit 2
 fi
 

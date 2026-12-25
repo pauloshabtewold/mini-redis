@@ -10,3 +10,8 @@ include docs/MEASUREMENTS.md
 
 # tests/test_replication_scripts.py imports the bench by path, so the sdist's suite needs it
 include scripts/replication_bench.py
+
+# tests/test_replication_scripts.py reads the compose file and runs sh -n and the no-docker path on
+# the live-run script, so the sdist's suite fails without both
+include docker-compose.replication.yml
+include scripts/replication-live-run.sh

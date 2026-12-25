@@ -39,7 +39,10 @@ BENCH_CLIENTS = 50
 BIND_LINE_SECONDS = 10
 # a delay sample that never arrives is a broken link, not a slow one
 DELAY_SAMPLE_SECONDS = 10
-CATCHUP_POLL_SECONDS = 0.01
+# link-up and offset polls: each figure that polls can be late by up to one interval, recorded in
+# the capture's definitions so a reader can weigh it
+LINK_POLL_SECONDS = 0.005
+BENCH_TIMEOUT_SECONDS = 600
 NOT_RUN = "not run: redis-benchmark not on PATH"
 
 
@@ -209,41 +212,57 @@ class Servers:
                 self._end(proc)
 
 
-def wait_link_up(port: int, deadline_seconds: float) -> None:
+def wait_link_up(port: int, deadline_seconds: float) -> int:
+    """Poll until master_link_status:up and return the perf_counter_ns of the poll that saw it."""
     deadline = time.monotonic() + deadline_seconds
     conn = Client("127.0.0.1", port)
     try:
         while time.monotonic() < deadline:
             if conn.replication().get("master_link_status") == "up":
-                return
-            time.sleep(0.05)
+                return time.perf_counter_ns()
+            time.sleep(LINK_POLL_SECONDS)
     finally:
         conn.close()
     raise BenchFailed("the follower on port %d: its link did not come up within %s s"
                       % (port, deadline_seconds))
 
 
-def measure_delay(leader: int, follower: int, samples: int) -> dict:
-    # per sample: from the leader's +OK for a unique SET to the first follower GET that returns it
+def _ranked(samples: list[int]) -> dict:
+    return {"count": len(samples), "median": nearest_rank(samples, 50), "p99": nearest_rank(samples, 99)}
+
+
+def measure_delay(leader: int, follower: int, samples: int, section: dict, floor: dict) -> None:
+    # per sample: from the leader's +OK for a unique SET to the first follower GET that returns it.
+    # Samples are appended to the capture's own section as they are taken, so a run that fails
+    # midway still keeps every raw sample it got
     writer, reader = Client("127.0.0.1", leader), Client("127.0.0.1", follower)
-    taken = []
-    before = _loadavg()
+    section.update({"unit": "ns", "loadavg_before": _loadavg(), "samples": []})
     try:
         for index in range(samples):
             key = "delay:%d" % index
             writer.call("SET", key, "v")
-            acked = time.perf_counter()
-            deadline = acked + DELAY_SAMPLE_SECONDS
+            acked = time.perf_counter_ns()
+            deadline = acked + DELAY_SAMPLE_SECONDS * 1_000_000_000
             while reader.call("GET", key) is None:
-                if time.perf_counter() > deadline:
+                if time.perf_counter_ns() > deadline:
                     raise BenchFailed("sample %d never reached the follower" % index)
-            taken.append((time.perf_counter() - acked) * 1000)
+            section["samples"].append(time.perf_counter_ns() - acked)
+        section["loadavg_after"] = _loadavg()
+        section.update(_ranked(section["samples"]))
+        # the same run's floor: a follower GET of a key it already holds, on the same connection, so
+        # a reader can see how much of each delay sample is that one read round trip. Nothing is
+        # subtracted from the delay samples; the two are reported side by side
+        floor.update({"unit": "ns", "loadavg_before": _loadavg(), "samples": []})
+        for _ in range(samples):
+            started = time.perf_counter_ns()
+            if reader.call("GET", "delay:0") is None:
+                raise BenchFailed("the follower lost delay:0 during the read round-trip floor")
+            floor["samples"].append(time.perf_counter_ns() - started)
+        floor["loadavg_after"] = _loadavg()
+        floor.update(_ranked(floor["samples"]))
     finally:
         writer.close()
         reader.close()
-    return {"unit": "ms", "count": len(taken), "median": nearest_rank(taken, 50),
-            "p99": nearest_rank(taken, 99), "loadavg_before": before, "loadavg_after": _loadavg(),
-            "samples": taken}
 
 
 def load_keys(leader: int, count: int) -> None:
@@ -257,11 +276,13 @@ def load_keys(leader: int, count: int) -> None:
 
 
 def measure_catchup(servers: Servers, leader: int, follower_leader: str, keys: int,
-                    link_deadline: float) -> tuple[dict, int]:
-    # from relaunching a killed follower until its slave_repl_offset reaches the leader's offset read
-    # at relaunch: the full sync plus everything written before it
+                    deadline_seconds: float) -> tuple[dict, int]:
+    # the headline figure runs from the relaunched follower's first master_link_status:up to its
+    # slave_repl_offset reaching the leader's master_repl_offset read before the relaunch; process
+    # start to link-up (interpreter start, bind, full sync and load) is kept apart as an integer
+    # start_to_link_up_ns, so neither hides inside the other
     load_keys(leader, keys)
-    old = next(port for port, _ in servers.procs.items() if port != leader)
+    old = next(port for port in servers.procs if port != leader)
     servers.kill(old)
     before = _loadavg()
     conn = Client("127.0.0.1", leader)
@@ -269,17 +290,23 @@ def measure_catchup(servers: Servers, leader: int, follower_leader: str, keys: i
         target = int(conn.replication()["master_repl_offset"])
     finally:
         conn.close()
-    started = time.perf_counter()
+    started = time.perf_counter_ns()
     port = servers.start("follower1", follower_leader)
-    wait_link_up(port, link_deadline)
+    linked = wait_link_up(port, deadline_seconds)
+    deadline = time.monotonic() + deadline_seconds
     follower = Client("127.0.0.1", port)
     try:
         while int(follower.replication()["slave_repl_offset"]) < target:
-            time.sleep(CATCHUP_POLL_SECONDS)
+            if time.monotonic() > deadline:
+                raise BenchFailed("the follower on port %d: its offset did not reach %d within %s s"
+                                  % (port, target, deadline_seconds))
+            time.sleep(LINK_POLL_SECONDS)
+        caught_up = time.perf_counter_ns()
     finally:
         follower.close()
-    seconds = time.perf_counter() - started
-    return ({"keys": keys, "seconds": seconds, "count": 1, "loadavg_before": before,
+    return ({"keys": keys, "seconds": (caught_up - linked) / 1e9, "count": 1,
+             "link_up_to_caught_up_ns": caught_up - linked, "start_to_link_up_ns": linked - started,
+             "leader_offset_target": target, "loadavg_before": before,
              "loadavg_after": _loadavg()}, port)
 
 
@@ -291,14 +318,42 @@ def _bench_order(runs: int) -> list[int]:
     return order
 
 
+def _text(stream) -> str:
+    # TimeoutExpired carries bytes, or None when nothing was read, even under text=True
+    if isinstance(stream, bytes):
+        return stream.decode(errors="replace")
+    return stream or ""
+
+
+def _benchmark_once(args: list[str]) -> tuple[str, str, dict, str | None]:
+    """stdout, stderr, requests/s per test, and why the run failed (None when it did not)."""
+    try:
+        done = subprocess.run(args, capture_output=True, text=True, timeout=BENCH_TIMEOUT_SECONDS)
+    except subprocess.TimeoutExpired as exc:
+        return (_text(exc.stdout), _text(exc.stderr), {},
+                "timed out after %d s" % BENCH_TIMEOUT_SECONDS)
+    rps = {}
+    for line in done.stdout.splitlines():
+        fields = [field.strip('"') for field in line.split(",")]
+        if fields and fields[0] in ("SET", "GET") and len(fields) > 1:
+            rps[fields[0]] = float(fields[1])
+    if done.returncode != 0:
+        return done.stdout, done.stderr, rps, "exit status %d" % done.returncode
+    missing = [test for test in ("SET", "GET") if test not in rps]
+    if missing:
+        return done.stdout, done.stderr, rps, "no %s row in the CSV output" % " or ".join(missing)
+    return done.stdout, done.stderr, rps, None
+
+
 def measure_throughput(servers: Servers, leader: int, follower_leader: str, counts: dict,
-                       out: Path, link_deadline: float) -> dict:
+                       out: Path, link_deadline: float, section: dict) -> None:
     binary = shutil.which("redis-benchmark")
     if binary is None:
-        return {"not_run": NOT_RUN}
-    version = subprocess.run([binary, "--version"], capture_output=True, text=True,
-                             timeout=10).stdout.strip()
-    runs = []
+        section["not_run"] = NOT_RUN
+        return
+    section["redis_benchmark"] = subprocess.run([binary, "--version"], capture_output=True,
+                                                text=True, timeout=10).stdout.strip()
+    runs = section["runs"] = []
     followers = [port for port in servers.procs if port != leader]
     for number, wanted in enumerate(_bench_order(counts["bench_runs"])):
         while len(followers) > wanted:
@@ -311,72 +366,122 @@ def measure_throughput(servers: Servers, leader: int, follower_leader: str, coun
             args = [binary, "-h", "127.0.0.1", "-p", str(leader), "-n", str(counts["bench_requests"]),
                     "-c", str(BENCH_CLIENTS), "-P", str(pipeline), "-t", "set,get", "--csv"]
             before = _loadavg()
-            done = subprocess.run(args, capture_output=True, text=True, timeout=600)
+            stdout, stderr, rps, failure = _benchmark_once(args)
             name = "redis-benchmark-%02d-f%d-P%d.txt" % (number, wanted, pipeline)
-            (out / name).write_text(done.stdout + done.stderr)
-            rps = {}
-            for line in done.stdout.splitlines():
-                fields = [field.strip('"') for field in line.split(",")]
-                if fields and fields[0] in ("SET", "GET") and len(fields) > 1:
-                    rps[fields[0]] = float(fields[1])
-            runs.append({"run": number, "followers": wanted, "pipeline": pipeline, "rps": rps,
-                         "args": args[1:], "stdout_file": name, "loadavg_before": before,
-                         "loadavg_after": _loadavg()})
-    return {"redis_benchmark": version, "runs": runs}
+            (out / name).write_text(stdout + stderr)
+            # a failed run stays in the list with its reason and stderr: it counts toward the run
+            # count and the summary names it, so a figure never comes from fewer runs than it says
+            runs.append({"run": number, "followers": wanted, "pipeline": pipeline,
+                         "status": "failed" if failure else "ok", "reason": failure,
+                         "stderr": stderr, "rps": {} if failure else rps, "args": args[1:],
+                         "stdout_file": name, "loadavg_before": before, "loadavg_after": _loadavg()})
+            section["run_count"] = len(runs)
+
+
+def _definitions(counts: dict) -> dict:
+    # what each figure is, written beside it, so a capture can be checked without this source
+    return {
+        "delay": {"start": "the leader's +OK reply to a unique SET has been read",
+                  "stop": "the first follower GET of that key returns its value",
+                  "clock": "time.perf_counter_ns", "poll_interval": "none: GETs are sent back to back",
+                  "sample_count": counts["delay_samples"]},
+        "read_round_trip_floor": {"start": "a follower GET of a key it already holds is sent",
+                                  "stop": "its reply has been read",
+                                  "clock": "time.perf_counter_ns", "poll_interval": "none",
+                                  "sample_count": counts["delay_samples"]},
+        "catchup": {"start": "the first INFO poll that reads master_link_status:up on the relaunched follower",
+                    "stop": "the first INFO poll whose slave_repl_offset is at or above the leader's "
+                            "master_repl_offset read before the relaunch",
+                    "clock": "time.perf_counter_ns", "poll_interval_seconds": LINK_POLL_SECONDS,
+                    "sample_count": 1,
+                    "start_to_link_up_ns": "from just before the follower's Popen to that first "
+                                           "link-up poll, at the same poll interval"},
+        "throughput": {"start": "redis-benchmark starts", "stop": "redis-benchmark exits",
+                       "clock": "redis-benchmark's own, as its CSV prints requests/s",
+                       "poll_interval": "none",
+                       "sample_count": "one per run listed under throughput.runs"},
+    }
 
 
 def _summary(capture: dict) -> list[str]:
     lines = []
-    delay = capture["delay"]
-    # every figure printed as captured: a %.3f would round a sample up, which no figure here may be
-    lines.append("replication delay: median %s ms, p99 %s ms (n=%d)"
-                 % (delay["median"], delay["p99"], delay["count"]))
-    for entry in capture["catchup"]:
-        lines.append("catch-up after a follower restart at %d keys: %s s (n=%d)"
-                     % (entry["keys"], entry["seconds"], entry["count"]))
-    throughput = capture["throughput"]
+    # every figure printed as captured: a formatted figure could be rounded up, which none here may be
+    for name, label in (("delay", "replication delay, leader +OK to first follower GET hit"),
+                        ("read_round_trip_floor", "follower GET round trip on an existing key")):
+        section = capture.get(name, {})
+        if "median" in section:
+            lines.append("%s: median %d ns, p99 %d ns (n=%d)"
+                         % (label, section["median"], section["p99"], section["count"]))
+    for entry in capture.get("catchup", []):
+        lines.append("catch-up from link-up to the leader's offset at %d keys: %s s (n=%d); "
+                     "start to link-up %d ns" % (entry["keys"], entry["seconds"], entry["count"],
+                                                 entry["start_to_link_up_ns"]))
+    throughput = capture.get("throughput", {})
     if "not_run" in throughput:
         lines.append("throughput: " + throughput["not_run"])
-    else:
-        groups: dict[tuple, list[float]] = {}
-        for run in throughput["runs"]:
-            for test, rps in run["rps"].items():
-                groups.setdefault((run["followers"], run["pipeline"], test), []).append(rps)
-        for (followers, pipeline, test), values in sorted(groups.items()):
-            # the values redis-benchmark printed, unformatted, so no figure here is rounded up
-            lines.append("throughput %s -P %d with %d followers: %s to %s requests/s (n=%d)"
-                         % (test, pipeline, followers, min(values), max(values), len(values)))
+    groups: dict[tuple, list[dict]] = {}
+    for run in throughput.get("runs", []):
+        groups.setdefault((run["followers"], run["pipeline"]), []).append(run)
+    for (followers, pipeline), runs in sorted(groups.items()):
+        ok = [run for run in runs if run["status"] == "ok"]
+        tally = "%d of %d runs succeeded" % (len(ok), len(runs))
+        for run in runs:
+            if run["status"] != "ok":
+                lines.append("throughput -P %d with %d followers: run %d failed: %s"
+                             % (pipeline, followers, run["run"], run["reason"]))
+        for test in ("GET", "SET"):
+            values = [run["rps"][test] for run in ok]
+            if values:
+                # the values redis-benchmark printed, unformatted, so no figure here is rounded up
+                lines.append("throughput %s -P %d with %d followers: %s to %s requests/s (n=%d; %s)"
+                             % (test, pipeline, followers, min(values), max(values), len(values), tally))
+        if not ok:
+            lines.append("throughput -P %d with %d followers: no figure (%s)" % (pipeline, followers, tally))
     return lines
+
+
+def _write_capture(out: Path, capture: dict) -> None:
+    capture["summary"] = _summary(capture)
+    (out / "capture.json").write_text(json.dumps(capture, indent=1) + "\n")
 
 
 def run(args) -> int:
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
     counts = QUICK if args.quick else FULL
+    # complete stays false until the last measurement returns, so a capture written on the way out of
+    # a failure is marked partial and still holds every raw sample already taken
     capture = {"host": list(os.uname()), "python": sys.version, "platform": platform.platform(),
-               "quick": args.quick, "counts": counts}
-    with tempfile.TemporaryDirectory(prefix="replication-bench-") as workdir:
-        servers = Servers(out, Path(workdir))
-        try:
-            leader = servers.start("leader")
-            follower_leader = args.follower_leader or "127.0.0.1:%d" % leader
-            follower = servers.start("follower1", follower_leader)
-            wait_link_up(follower, args.link_deadline)
-            capture["delay"] = measure_delay(leader, follower, counts["delay_samples"])
-            capture["catchup"] = []
-            for keys in counts["catchup_keys"]:
-                entry, follower = measure_catchup(
-                    servers, leader, follower_leader, keys, args.link_deadline)
-                capture["catchup"].append(entry)
-            capture["throughput"] = measure_throughput(
-                servers, leader, follower_leader, counts, out, args.link_deadline)
-        except BenchFailed as exc:
-            print("replication bench failed: %s" % exc, file=sys.stderr)
-            return 1
-        finally:
-            servers.kill_all()
-    capture["summary"] = _summary(capture)
-    (out / "capture.json").write_text(json.dumps(capture, indent=1) + "\n")
+               "quick": args.quick, "counts": counts, "complete": False,
+               "definitions": _definitions(counts)}
+    try:
+        with tempfile.TemporaryDirectory(prefix="replication-bench-") as workdir:
+            servers = Servers(out, Path(workdir))
+            try:
+                leader = servers.start("leader")
+                follower_leader = args.follower_leader or "127.0.0.1:%d" % leader
+                follower = servers.start("follower1", follower_leader)
+                wait_link_up(follower, args.link_deadline)
+                capture["delay"], capture["read_round_trip_floor"] = {}, {}
+                measure_delay(leader, follower, counts["delay_samples"], capture["delay"],
+                              capture["read_round_trip_floor"])
+                capture["catchup"] = []
+                for keys in counts["catchup_keys"]:
+                    entry, follower = measure_catchup(
+                        servers, leader, follower_leader, keys, args.link_deadline)
+                    capture["catchup"].append(entry)
+                capture["throughput"] = {}
+                measure_throughput(servers, leader, follower_leader, counts, out,
+                                   args.link_deadline, capture["throughput"])
+                capture["complete"] = True
+            finally:
+                servers.kill_all()
+    except BenchFailed as exc:
+        capture["failure"] = str(exc)
+        print("replication bench failed: %s" % exc, file=sys.stderr)
+        return 1
+    finally:
+        _write_capture(out, capture)
     print("\n".join(capture["summary"]))
     print("capture written to %s" % (out / "capture.json"))
     return 0
@@ -388,7 +493,8 @@ def main(argv=None) -> int:
     parser.add_argument("--quick", action="store_true",
                         help="small counts that finish in seconds, for the tests")
     parser.add_argument("--link-deadline", type=float, default=30, metavar="SECONDS",
-                        help="how long a follower's link may take to come up; the default is 30")
+                        help="how long a follower's link may take to come up, and a relaunched "
+                             "follower's offset to reach the leader's; the default is 30")
     parser.add_argument("--follower-leader", metavar="HOST:PORT",
                         help="followers replicate from this address instead of the bench's own "
                              "leader; it exists for the test of the failure path")
