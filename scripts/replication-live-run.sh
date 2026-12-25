@@ -3,7 +3,8 @@
 # its own container, 20000 writes while follower2 is killed and started again, and identical data
 # on all three at the end.
 #
-# What it does. Builds the image and starts docker-compose.replication.yml, waits for each server's
+# What it does. Builds the image once, through the leader service, and starts
+# docker-compose.replication.yml without building again, waits for each server's
 # `listening on` line and for both followers' links, then writes n = 0..19999 against the leader,
 # the operation chosen by n mod 4: SET k:n, INCR counter, RPUSH list:(n mod 100), and
 # EXPIRE k:(n-3) 3600, which always names the key SET three writes earlier, so every EXPIRE lands
@@ -82,7 +83,11 @@ live_run() {
     echo "FOLLOWER2_START_AFTER=$FOLLOWER2_START_AFTER"
     docker version --format 'docker {{.Server.Version}}'
     compose version
-    compose up --build --detach || return 1
+    # all three services share `build: .` and one image tag, so `up --build` builds that tag up to
+    # three times in parallel; on a cold cache the classic builder (no buildx) races them and the
+    # loser fails with "already exists, but accessing it also failed". One build, then no-build up.
+    compose build leader || return 1
+    compose up --no-build --detach || return 1
     for service in leader follower1 follower2; do
         wait_listening "$service" || return 1
     done
