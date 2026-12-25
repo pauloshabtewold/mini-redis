@@ -1,7 +1,7 @@
 # How replication works
 
-One leader takes every write. Any number of followers, each its own process, hold a full copy
-of its keyspace and serve reads.
+One leader takes every write. Up to 8 followers, each its own process, hold a full copy of its
+keyspace and serve reads.
 
 ## The sync, step by step
 
@@ -22,8 +22,9 @@ What streams is each command's effects, not the client's command. `SET k v EX 10
 `SET k v` and an absolute `PEXPIREAT`, so both copies expire at the same instant. `NX` and `XX`
 are decided on the leader. Re-running the raw command on a follower would be wrong: `SET k v
 NX` could write where the leader did not, and `EXPIRE k 10` a moment later sets a different
-deadline. Only `INCR`, `DECR` and the four list pushes and pops stream as themselves, which is
-safe because the copies are identical at the sync offset and applied in the same order.
+deadline. `INCR`, `DECR` and the four list pushes and pops are the ones that stream unresolved
+and re-read the follower's own copy, which is safe because the copies are identical at the sync
+offset and applied in the same order.
 
 Expiry is the leader's decision alone. A follower hides an expired key from its clients but
 never deletes it; the key leaves when the leader's `DEL` arrives.
@@ -45,8 +46,9 @@ The price is the loss below.
 There is no automatic failover and no leader election, no clustering or sharding (every
 follower holds the whole keyspace), and no partial resync, so every reconnect copies the whole
 keyspace again. The sync is unauthenticated, so a follower port belongs on loopback or a trusted
-network. When the leader dies, writes stop until it is restarted and the followers keep serving
-reads of what they hold.
+network. A leader takes at most 8 followers and answers the next `PSYNC` with `ERR max number
+of followers reached (8)`. When the leader dies, writes stop until it is restarted and the
+followers keep serving reads of what they hold.
 
 ## What is lost if the leader dies
 
