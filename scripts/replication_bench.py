@@ -277,10 +277,12 @@ def load_keys(leader: int, count: int) -> None:
 
 def measure_catchup(servers: Servers, leader: int, follower_leader: str, keys: int,
                     deadline_seconds: float) -> tuple[dict, int]:
-    # the headline figure runs from the relaunched follower's first master_link_status:up to its
-    # slave_repl_offset reaching the leader's master_repl_offset read before the relaunch; process
-    # start to link-up (interpreter start, bind, full sync and load) is kept apart as an integer
-    # start_to_link_up_ns, so neither hides inside the other
+    # the headline figure runs from just before the follower's Popen to its slave_repl_offset
+    # reaching the leader's master_repl_offset read before the relaunch, so it holds interpreter
+    # start, bind, the full sync and the snapshot load. Link-up alone cannot start the clock: the
+    # follower reports link up only once the snapshot is installed, with its offset already taken
+    # from +FULLRESYNC, so link-up to offset is one INFO round trip at any key count. The two legs
+    # stay as integer start_to_link_up_ns and link_up_to_caught_up_ns, so neither hides inside the other
     load_keys(leader, keys)
     old = next(port for port in servers.procs if port != leader)
     servers.kill(old)
@@ -304,7 +306,7 @@ def measure_catchup(servers: Servers, leader: int, follower_leader: str, keys: i
         caught_up = time.perf_counter_ns()
     finally:
         follower.close()
-    return ({"keys": keys, "seconds": (caught_up - linked) / 1e9, "count": 1,
+    return ({"keys": keys, "seconds": (caught_up - started) / 1e9, "count": 1,
              "link_up_to_caught_up_ns": caught_up - linked, "start_to_link_up_ns": linked - started,
              "leader_offset_target": target, "loadavg_before": before,
              "loadavg_after": _loadavg()}, port)
@@ -389,13 +391,16 @@ def _definitions(counts: dict) -> dict:
                                   "stop": "its reply has been read",
                                   "clock": "time.perf_counter_ns", "poll_interval": "none",
                                   "sample_count": counts["delay_samples"]},
-        "catchup": {"start": "the first INFO poll that reads master_link_status:up on the relaunched follower",
+        "catchup": {"start": "just before the follower's Popen; the figure includes interpreter start, "
+                             "bind, the full sync and the snapshot load",
                     "stop": "the first INFO poll whose slave_repl_offset is at or above the leader's "
                             "master_repl_offset read before the relaunch",
                     "clock": "time.perf_counter_ns", "poll_interval_seconds": LINK_POLL_SECONDS,
                     "sample_count": 1,
-                    "start_to_link_up_ns": "from just before the follower's Popen to that first "
-                                           "link-up poll, at the same poll interval"},
+                    "start_to_link_up_ns": "from just before the follower's Popen to the first "
+                                           "INFO poll that reads master_link_status:up, at the "
+                                           "same poll interval",
+                    "link_up_to_caught_up_ns": "from that first link-up poll to the stop poll"},
         "throughput": {"start": "redis-benchmark starts", "stop": "redis-benchmark exits",
                        "clock": "redis-benchmark's own, as its CSV prints requests/s",
                        "poll_interval": "none",
@@ -413,9 +418,10 @@ def _summary(capture: dict) -> list[str]:
             lines.append("%s: median %d ns, p99 %d ns (n=%d)"
                          % (label, section["median"], section["p99"], section["count"]))
     for entry in capture.get("catchup", []):
-        lines.append("catch-up from link-up to the leader's offset at %d keys: %s s (n=%d); "
-                     "start to link-up %d ns" % (entry["keys"], entry["seconds"], entry["count"],
-                                                 entry["start_to_link_up_ns"]))
+        lines.append("catch-up after a follower restart, relaunch to the leader's offset at %d keys: "
+                     "%s s (n=%d); start to link-up %d ns, link-up to offset %d ns"
+                     % (entry["keys"], entry["seconds"], entry["count"],
+                        entry["start_to_link_up_ns"], entry["link_up_to_caught_up_ns"]))
     throughput = capture.get("throughput", {})
     if "not_run" in throughput:
         lines.append("throughput: " + throughput["not_run"])
