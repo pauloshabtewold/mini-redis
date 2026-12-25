@@ -21,6 +21,8 @@ import subprocess
 import sys
 import tempfile
 
+import pytest
+
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 SECURITY_MD = REPO_ROOT / "SECURITY.md"
 CI_YML = REPO_ROOT / ".github" / "workflows" / "ci.yml"
@@ -166,8 +168,7 @@ def _checkout_steps(text):
     return steps
 
 
-# M-005-S1-djzd
-def test_M_005_S1_djzd_security_md_names_version_and_private_reporting_path():
+def _s1_security_md_names_version_and_private_reporting_path():
     text = _security_text()
     lowered = text.lower()
     assert "0.1.0" in text, "SECURITY.md does not name the supported version 0.1.0"
@@ -189,8 +190,7 @@ def test_M_005_S1_djzd_security_md_names_version_and_private_reporting_path():
         PROMISED_TIME.findall(text))
 
 
-# M-005-S1-djzd
-def test_M_005_S1_djzd_release_scan_reports_no_no_security_md_finding():
+def _s1_release_scan_reports_no_no_security_md_finding():
     _security_text()
     _, output, tiers = _release_scan()
     hits = [line for line in output.splitlines() if "no-security-md" in line]
@@ -198,8 +198,7 @@ def test_M_005_S1_djzd_release_scan_reports_no_no_security_md_finding():
     assert not [f for f in tiers["findings"] if f["rule"] == "no-security-md"]
 
 
-# M-005-S2-djzd
-def test_M_005_S2_djzd_ci_yml_sets_read_permissions_and_drops_checkout_credentials():
+def _s2_ci_yml_sets_read_permissions_and_drops_checkout_credentials():
     text = _read(CI_YML)
     block = re.search(r"^permissions:[ \t]*\n((?:[ \t]+.*\n?)+)", text, re.MULTILINE)
     assert block is not None, "ci.yml has no top-level permissions block"
@@ -215,8 +214,7 @@ def test_M_005_S2_djzd_ci_yml_sets_read_permissions_and_drops_checkout_credentia
         == [False, False, True], "only the front-page checkout keeps fetch-depth: 0"
 
 
-# M-005-S2-djzd
-def test_M_005_S2_djzd_every_other_ci_yml_line_is_byte_identical():
+def _s2_every_other_ci_yml_line_is_byte_identical():
     before = _run(["git", "show", "%s:%s" % (BASE_COMMIT, CI_YML_REL)])
     assert before.returncode == 0, before.stderr
     after = _strip_m005_changes(_read(CI_YML))
@@ -225,8 +223,7 @@ def test_M_005_S2_djzd_every_other_ci_yml_line_is_byte_identical():
         "ci.yml changed beyond the permissions block, persist-credentials and the pins")
 
 
-# M-005-S2-djzd
-def test_M_005_S2_djzd_zizmor_offline_reports_zero_findings():
+def _s2_zizmor_offline_reports_zero_findings():
     assert shutil.which("zizmor"), "zizmor is not installed"
     result = _run(["zizmor", "--offline", "--format", "json", CI_YML_REL], timeout=110)
     findings = json.loads(result.stdout or "[]")
@@ -235,8 +232,7 @@ def test_M_005_S2_djzd_zizmor_offline_reports_zero_findings():
     assert result.returncode == 0, result.stderr[-2000:]
 
 
-# M-005-S2-djzd
-def test_M_005_S2_djzd_actionlint_exits_0():
+def _s2_actionlint_exits_0():
     assert shutil.which("actionlint"), "actionlint is not installed"
     result = _run(["actionlint", CI_YML_REL], timeout=110)
     assert result.returncode == 0, "actionlint exited %d:\n%s%s" % (
@@ -245,8 +241,7 @@ def test_M_005_S2_djzd_actionlint_exits_0():
     assert "permissions:" in _read(CI_YML)
 
 
-# M-005-S2-djzd
-def test_M_005_S2_djzd_branch_ci_run_passes_every_job():
+def _s2_branch_ci_run_passes_every_job():
     changed = _run(["git", "log", "--format=%H", "%s..HEAD" % BASE_COMMIT, "--", CI_YML_REL])
     assert changed.returncode == 0, changed.stderr
     ci_commits = changed.stdout.split()
@@ -269,8 +264,7 @@ def test_M_005_S2_djzd_branch_ci_run_passes_every_job():
     assert {name: jobs[name] for name in expected} == dict.fromkeys(expected, "success"), jobs
 
 
-# M-005-S3-djzd
-def test_M_005_S3_djzd_every_uses_line_is_pinned_to_a_sha_with_its_tag_comment():
+def _s3_every_uses_line_is_pinned_to_a_sha_with_its_tag_comment():
     uses = _uses_lines(_read(CI_YML))
     assert len(uses) == 6, "expected six uses: lines, found %d" % len(uses)
     unpinned = [line.strip() for line in uses if SHA_PIN.match(line) is None]
@@ -278,8 +272,7 @@ def test_M_005_S3_djzd_every_uses_line_is_pinned_to_a_sha_with_its_tag_comment()
         "\n".join(unpinned))
 
 
-# M-005-S3-djzd
-def test_M_005_S3_djzd_each_pin_equals_git_ls_remote_of_its_tag():
+def _s3_each_pin_equals_git_ls_remote_of_its_tag():
     uses = _uses_lines(_read(CI_YML))
     assert uses, "ci.yml has no uses: line"
     for line in uses:
@@ -299,8 +292,7 @@ def test_M_005_S3_djzd_each_pin_equals_git_ls_remote_of_its_tag():
             action, pin.group("sha"), tag, expected)
 
 
-# M-005-S4-djzd
-def test_M_005_S4_djzd_release_scan_has_no_blocking_finding_from_the_named_checks():
+def _s4_release_scan_has_no_blocking_finding_from_the_named_checks():
     _, output, tiers = _release_scan()
     blocking = [line for line in _blocking_lines(output)
                 if line.split()[2].split("/", 1)[0] in NO_BLOCKING_CHECKS]
@@ -310,8 +302,7 @@ def test_M_005_S4_djzd_release_scan_has_no_blocking_finding_from_the_named_check
     assert not failed, "named checks fail at the release scan: %r" % failed
 
 
-# M-005-S4-djzd
-def test_M_005_S4_djzd_absent_tool_check_is_unverified_and_never_passed():
+def _s4_absent_tool_check_is_unverified_and_never_passed():
     _, output, tiers = _release_scan()
     checks = tiers["checks"]
     unverified_listed = {line.split()[1] for line in output.splitlines()
@@ -361,3 +352,42 @@ def test_M_005_S5_djzd_unprotected_main_or_reporting_off_is_one_blocked_on_paulo
     assert len(matching) == 1, (
         "expected one blocked-on-paulos ledger line naming %r with its gh api command, "
         "found %d of %d blocked lines" % ([name for name, _ in off], len(matching), len(blocked)))
+
+
+# M-005-S1-djzd
+@pytest.mark.parametrize("check", [
+    pytest.param(_s1_security_md_names_version_and_private_reporting_path, id="security_md_names_version_and_private_reporting_path"),
+    pytest.param(_s1_release_scan_reports_no_no_security_md_finding, id="release_scan_reports_no_no_security_md_finding"),
+])
+def test_M_005_S1_djzd_security_md_and_release_scan_repo_hygiene(check):
+    check()
+
+
+# M-005-S2-djzd
+@pytest.mark.parametrize("check", [
+    pytest.param(_s2_ci_yml_sets_read_permissions_and_drops_checkout_credentials, id="ci_yml_sets_read_permissions_and_drops_checkout_credentials"),
+    pytest.param(_s2_every_other_ci_yml_line_is_byte_identical, id="every_other_ci_yml_line_is_byte_identical"),
+    pytest.param(_s2_zizmor_offline_reports_zero_findings, id="zizmor_offline_reports_zero_findings"),
+    pytest.param(_s2_actionlint_exits_0, id="actionlint_exits_0"),
+    pytest.param(_s2_branch_ci_run_passes_every_job, id="branch_ci_run_passes_every_job"),
+])
+def test_M_005_S2_djzd_ci_yml_hardened_lints_clean_and_branch_ci_passes(check):
+    check()
+
+
+# M-005-S3-djzd
+@pytest.mark.parametrize("check", [
+    pytest.param(_s3_every_uses_line_is_pinned_to_a_sha_with_its_tag_comment, id="every_uses_line_is_pinned_to_a_sha_with_its_tag_comment"),
+    pytest.param(_s3_each_pin_equals_git_ls_remote_of_its_tag, id="each_pin_equals_git_ls_remote_of_its_tag"),
+])
+def test_M_005_S3_djzd_every_uses_pinned_to_ls_remote_sha_of_its_tag(check):
+    check()
+
+
+# M-005-S4-djzd
+@pytest.mark.parametrize("check", [
+    pytest.param(_s4_release_scan_has_no_blocking_finding_from_the_named_checks, id="release_scan_has_no_blocking_finding_from_the_named_checks"),
+    pytest.param(_s4_absent_tool_check_is_unverified_and_never_passed, id="absent_tool_check_is_unverified_and_never_passed"),
+])
+def test_M_005_S4_djzd_release_scan_no_blocking_and_absent_tools_unverified(check):
+    check()
