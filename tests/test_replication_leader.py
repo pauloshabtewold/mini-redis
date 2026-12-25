@@ -15,6 +15,7 @@ import selectors
 import socket
 import struct
 import time
+from collections.abc import Iterable
 
 import persistence
 import replication
@@ -109,7 +110,9 @@ def attach(server, connect, listening_port=None, read_snapshot=True):
         pump(server)
         return peer, None
     pump_until(server, lambda: parse_fullresync(peer.buf) is not None, "the FULLRESYNC and snapshot", [peer])
-    replid, offset, snapshot, end = parse_fullresync(peer.buf)
+    parsed = parse_fullresync(peer.buf)
+    assert parsed is not None
+    replid, offset, snapshot, end = parsed
     del peer.buf[:end]
     return peer, (replid, offset, snapshot)
 
@@ -121,6 +124,7 @@ def ask(server, client, data, peers=(), tick=False):
     pump_until(server, lambda: _one_reply(client.buf) is not None, "a reply to %r" % data[:40],
                [client, *peers], tick)
     reply = _one_reply(client.buf)
+    assert reply is not None
     del client.buf[:len(reply)]
     return reply
 
@@ -174,7 +178,9 @@ def test_M_001_S1_djzd_psync_answers_fullresync_and_a_snapshot_that_decodes_to_t
         assert ask(server, client, command(b"RPUSH", b"l", b"a", b"b", b"c")) == b":3\r\n"
         assert ask(server, client, command(b"SET", b"t", b"x", b"PX", b"100000")) == b"+OK\r\n"
 
-        follower, (replid, offset, snapshot) = attach(server, connect)
+        follower, sync = attach(server, connect)
+        assert sync is not None
+        replid, offset, snapshot = sync
 
         assert re.fullmatch(rb"[0-9a-f]{40}", replid), replid
         assert offset == 0, "nothing has been streamed yet, so the stream starts at 0"
@@ -183,7 +189,9 @@ def test_M_001_S1_djzd_psync_answers_fullresync_and_a_snapshot_that_decodes_to_t
         assert got == sorted(server._store.snapshot_items())
         assert [(key, kind) for key, kind, _value, _deadline in got] == [
             (b"l", b"list"), (b"s", b"string"), (b"t", b"string")]
-        assert list(got[0][2]) == [b"a", b"b", b"c"]
+        listed = got[0][2]
+        assert isinstance(listed, Iterable), listed
+        assert list(listed) == [b"a", b"b", b"c"]
         assert got[1][2:] == (b"v", -1)
         assert got[2][2] == b"x" and got[2][3] > 0, "the TTL key arrives with its deadline"
 
@@ -240,7 +248,9 @@ def test_M_001_S3_djzd_info_replication_shows_the_follower_with_its_port_and_ack
     with listening() as (server, connect, _listener):
         client = Peer(connect())
         pump(server)
-        follower, (replid, offset, _snapshot) = attach(server, connect, listening_port=6380)
+        follower, sync = attach(server, connect, listening_port=6380)
+        assert sync is not None
+        replid, _offset, _snapshot = sync
         assert ask(server, client, command(b"SET", b"k", b"v"), [follower]) == b"+OK\r\n"
         pump_until(server, lambda: len(follower.buf) >= len(SET_K_V), "the SET on the stream", [follower])
         assert bytes(follower.buf) == SET_K_V
@@ -289,7 +299,9 @@ def test_M_001_S4_djzd_a_snapshot_past_the_write_limit_arrives_whole_while_a_cli
 
         pump_until(server, lambda: parse_fullresync(follower.buf) is not None,
                    "the whole snapshot", [follower])
-        _replid, _offset, snapshot, _end = parse_fullresync(follower.buf)
+        parsed = parse_fullresync(follower.buf)
+        assert parsed is not None
+        _replid, _offset, snapshot, _end = parsed
         assert sorted(persistence.decode(snapshot).snapshot_items()) == sorted(store.snapshot_items())
         assert followers(server) == [conn]
 
@@ -386,8 +398,9 @@ def test_M_001_S7_djzd_a_zero_limit_keeps_a_never_reading_follower_with_32_mib_q
         attached = followers(server)
         assert len(attached) == 1, "PSYNC did not attach the connection as a follower"
         conn = attached[0]
-        assert conn.replication_state.stream_bytes_queued >= SETS * len(VALUE_64K), (
-            conn.replication_state.stream_bytes_queued)
+        state = conn.replication_state
+        assert state is not None
+        assert state.stream_bytes_queued >= SETS * len(VALUE_64K), state.stream_bytes_queued
         assert warnings_naming(caplog, follower.sock) == [], (
             [r.getMessage() for r in warnings_naming(caplog, follower.sock)])
         assert info_replication(server, client, tick=True)[b"connected_slaves"] == b"1"
