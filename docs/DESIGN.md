@@ -324,8 +324,8 @@ same pause.
 **Deliberate differences from Redis.** There is no replication backlog and so no partial
 resync: every reconnect is a full resync. There are no chained replicas: `PSYNC` to a
 follower is refused. The snapshot is this server's own MRDB format and not RDB, so a real
-Redis replica cannot sync from it and `redis-cli --rdb` stops at `SYNC`. And the role is
-fixed by `--replicaof` at startup, with no `REPLICAOF` command to change it.
+Redis replica cannot sync from it and `redis-cli --rdb` stops at `SYNC`. And the role comes
+from `--replicaof` at startup, and no `REPLICAOF` command changes it.
 
 ## Deliberate differences from real Redis
 
