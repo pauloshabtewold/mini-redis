@@ -52,7 +52,7 @@ def _bin_without(directory, *missing):
     for name in missing:
         # the precondition the scenario names, checked rather than assumed
         assert subprocess.run(["sh", "-c", "command -v %s" % name], env={"PATH": str(directory)},
-                              capture_output=True).returncode != 0, "%s is still on the test PATH" % name
+                              capture_output=True, check=False).returncode != 0, "%s is still on the test PATH" % name
     return str(directory)
 
 
@@ -98,10 +98,10 @@ def _sections(docs, pattern, outside=None):
         for path, value in _walk(doc):
             if outside and any(re.search(outside, part, re.IGNORECASE) for part in path[:-1]):
                 continue
-            if path and re.search(pattern, path[-1], re.IGNORECASE):
-                # a section nested inside one already found is part of it, not a second one
-                if not any(value is outer or _contains(outer, value) for outer in found):
-                    found.append(value)
+            # a section nested inside one already found is part of it, not a second one
+            if (path and re.search(pattern, path[-1], re.IGNORECASE)
+                    and not any(value is outer or _contains(outer, value) for outer in found)):
+                found.append(value)
     return found
 
 
@@ -132,7 +132,7 @@ def _run_bench(cwd, out, *extra):
     env = dict(os.environ, PATH=_bin_without(cwd / "bin", "redis-benchmark"))
     started = time.monotonic()
     result = subprocess.run([sys.executable, str(BENCH), "--quick", "--out", str(out), *extra],
-                            cwd=cwd, env=env, capture_output=True, text=True, timeout=60)
+                            cwd=cwd, env=env, capture_output=True, text=True, timeout=60, check=False)
     return result, time.monotonic() - started
 
 
@@ -289,7 +289,7 @@ def test_M_003_S1_djzd_compose_file_and_live_run_script_are_well_formed():
             "command in shell form: %r" % command)
 
     assert LIVE_RUN.is_file(), "%s is missing" % LIVE_RUN
-    syntax = subprocess.run(["sh", "-n", str(LIVE_RUN)], capture_output=True, text=True)
+    syntax = subprocess.run(["sh", "-n", str(LIVE_RUN)], capture_output=True, text=True, check=False)
     assert syntax.returncode == 0, syntax.stderr
 
 
@@ -297,6 +297,6 @@ def test_M_003_S6_djzd_live_run_without_docker_prints_blocked_and_exits_2(tmp_pa
     env = dict(os.environ, PATH=_bin_without(tmp_path / "bin", "docker"),
                PROOF_DIR=str(tmp_path / "proof"))
     result = subprocess.run(["sh", str(LIVE_RUN)], cwd=REPO_ROOT, env=env,
-                            capture_output=True, text=True, timeout=60)
+                            capture_output=True, text=True, timeout=60, check=False)
     assert result.returncode == 2, result.stdout + result.stderr
     assert "blocked" in (result.stdout + result.stderr).lower()
