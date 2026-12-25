@@ -37,7 +37,7 @@ from collections.abc import Callable
 
 import persistence
 import resp
-from connection import Connection, ReplicationState, Role
+from connection import Connection, Role
 from store import ExpiryMode
 
 # module constants and not flags: no deployment needs to tune them, and a test can monkeypatch
@@ -89,9 +89,10 @@ class FollowerState:
         # to keep its link timeout from firing on a long sync, and those ACKs can only repeat this
         # offset: the stream bytes past it sit behind the snapshot in the same buffer
         self.sync_offset = 0
-        # True once an ACK names an offset past sync_offset, which needs the snapshot loaded and a
-        # stream byte read after it; the 1 s heartbeat PING supplies that byte when nothing is written.
-        # an empty write buffer says only that the kernel took the rest, not that it arrived
+        # True once an ACK, at any offset and sync_offset included, arrives while no snapshot byte is
+        # left in the write buffer. the offset cannot tell a mid-transfer ACK from one sent after the
+        # load, since both repeat sync_offset; the buffer can rule out the ACKs sent while the leader
+        # still held snapshot bytes. one the kernel had taken but not delivered still counts
         self.acked = False
 
 
@@ -167,7 +168,7 @@ class FollowerSet:
             # every ACK, mid-transfer ones included, refreshes the link timeout and the reported offset
             state.ack_offset = offset
             state.last_ack_at = now
-            if offset > state.sync_offset:
+            if len(conn.write_buffer) <= state.stream_bytes_queued:
                 state.acked = True
             return None
         if option == b"listening-port":
@@ -198,9 +199,10 @@ class FollowerSet:
                 if now - _state_of(conn).last_ack_at > LINK_TIMEOUT_SECONDS]
 
     def is_syncing(self, conn: Connection) -> bool:
-        # true until an ACK past the FULLRESYNC offset, and while snapshot bytes are still in the
-        # buffer: the send_bulk INFO reports. the buffer alone empties as soon as the kernel holds the
-        # snapshot's tail, and a follower that dies then has still not received the whole snapshot
+        # true while snapshot bytes are still in the buffer, and until an ACK arrives after the last
+        # of them left it: the send_bulk INFO reports. the buffer alone empties as soon as the kernel
+        # holds the snapshot's tail, and a follower that dies then has still not received the whole
+        # snapshot
         state = _state_of(conn)
         return not state.acked or len(conn.write_buffer) > state.stream_bytes_queued
 
@@ -221,7 +223,7 @@ class FollowerSet:
         return lines
 
 
-def _state_of(conn: Connection) -> ReplicationState:
+def _state_of(conn: Connection) -> FollowerState:
     # attach() gives every follower its state before adding it to the set, so None here is a
     # leader bug and not anything a peer sent
     state = conn.replication_state

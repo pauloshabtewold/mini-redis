@@ -1175,7 +1175,12 @@ class Server:
             # a follower sends ACKs and nothing else that is answered: a reply would land in the
             # stream it is reading, so anything else is counted and dropped
             if name == b"REPLCONF":
-                self._followers.handle_replconf(conn, argv, time.monotonic())
+                reply = self._followers.handle_replconf(conn, argv, time.monotonic())
+                if reply is not None and reply.startswith(b"-"):
+                    # a malformed ACK refreshes nothing, so ignoring it would end in the stale drop
+                    # ten seconds later under the wrong reason; dropped now, as a protocol error is
+                    self._drop_follower_for_bad_replconf(conn, reply)
+                    return _STOP_BATCH
             return True
         if name == b"PSYNC":
             self._attach_follower(conn)
@@ -1204,6 +1209,13 @@ class Server:
         self._loop.set_read_interest(conn, True)
         conn.incomplete_since = None
         self._flush(conn)
+
+    def _drop_follower_for_bad_replconf(self, conn: Connection, reply: bytes) -> None:
+        # the error is the reply the follower would have got, read as text: it names the option or
+        # value at fault, and a log line cannot carry the RESP framing
+        error = reply[1:].rstrip(b"\r\n").decode("ascii", "replace")
+        logger.warning("dropping follower %s: protocol error: %s", conn.addr, error)
+        self._close(conn)
 
     def _lose_follower(self, conn: Connection) -> None:
         # one line naming why, so a follower that died mid-sync is told apart from one that left later

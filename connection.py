@@ -6,23 +6,8 @@ import fcntl
 import itertools
 import socket
 import termios
-from typing import Protocol
 
 import resp
-
-
-class ReplicationState(Protocol):
-    """The fields of `replication.FollowerState` that this module's readers may name.
-
-    Structural, so connection.py types the slot without importing the module that fills it.
-    """
-
-    listening_port: int | None
-    ack_offset: int
-    last_ack_at: float
-    stream_bytes_queued: int
-    acked: bool
-
 
 # One recv() per readable event, never a loop
 RECV_SIZE = 65536
@@ -121,8 +106,8 @@ class Connection:
         self.role = role
         # filled and interpreted only by their owning module
         self.rate_limit_state = None
-        self.replication_state: ReplicationState | None = None
-        # untyped like rate_limit_state, so this module gains no import for what fills it: a handler
+        self.replication_state = None
+        # untyped like the two above, so this module gains no import for what fills it: a handler
         # may read the named public attributes of what is here and nothing else, no method calls
         self.server = None
 

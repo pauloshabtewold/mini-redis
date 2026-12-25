@@ -342,11 +342,12 @@ read a real server's. On the leader, `master_repl_offset` counts every byte of t
 and each `slaveN` line is one follower: `offset` is the last offset it acknowledged, so
 the difference is how many stream bytes it has not yet acknowledged, the leader's `PING`s
 included. A follower acknowledges once a second, so that count can be up to a second stale,
-and `lag` is seconds since that acknowledgement. `state` reads `send_bulk` until the follower holds the whole snapshot and
-has acknowledged past it, and `online` after. In the transcript `slave0` had applied all 59 bytes,
+and `lag` is seconds since that acknowledgement. `state` reads `send_bulk` while snapshot bytes
+for that follower are still queued on the leader, and until the follower acknowledges, at any
+offset, after the last of them has left; it reads `online` after. In the transcript `slave0` had applied all 59 bytes,
 as its own `slave_repl_offset` shows, but its last acknowledgement named 45: the 14 bytes
 between are the leader's once-a-second `PING`, not a write. Read within a second of the
-followers linking, before either had acknowledged past the snapshot, the same
+followers linking, the same
 two lines said `state=send_bulk,offset=0` (`info-capture-20261225T103017Z`). On a follower,
 `master_link_status` is `up` while the stream is flowing and `slave_repl_offset` is how far
 into it this follower has applied.

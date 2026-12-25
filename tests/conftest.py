@@ -149,7 +149,7 @@ def launch_server(snapshot_path, extra_args=(), attempts=5, port=None, stderr=No
     `port`, when given, is used on every attempt instead of `free_port()`: it exists so a
     leader can be relaunched on the port its followers point at, which a fresh number
     would leave them dialling forever. `stderr` is handed to `Popen` as given, and the
-    default of None keeps today's inherited stderr: it exists so a test can read the
+    default of None inherits this process's stderr: it exists so a test can read the
     server's WARNING lines from a file it opened, which an inherited stream never lets it.
     """
     for _ in range(attempts):
