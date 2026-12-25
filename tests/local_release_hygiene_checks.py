@@ -7,8 +7,9 @@ Run it by path from a checkout:
 
     .venv/bin/python -m pytest -q tests/local_release_hygiene_checks.py
 
-SOLATIS_SCRIPTS names the directory the release scan runs from and SOLATIS_STATE_DIR the planner
-state directory whose ledger.md the S5 check reads; both default to this machine's paths.
+MINI_REDIS_SOLATIS_SCRIPTS names the directory the release scan runs from and
+MINI_REDIS_SOLATIS_STATE_DIR the planner state directory whose ledger.md the S5 check reads.
+Neither has a default, and a check that needs one fails naming the variable when it is unset.
 """
 
 import functools
@@ -29,14 +30,9 @@ CI_YML = REPO_ROOT / ".github" / "workflows" / "ci.yml"
 CI_YML_REL = ".github/workflows/ci.yml"
 # the last commit before M-005, whose ci.yml every line not named in the M-005 change must match
 BASE_COMMIT = "caaa742"
-SOLATIS_SCRIPTS = pathlib.Path(os.environ.get(
-    "SOLATIS_SCRIPTS",
-    str(pathlib.Path.home() / "code" / "claude-config" / "vendor" / "solatis-workflow"
-        / "skills" / "scripts")))
-STATE_DIR = pathlib.Path(os.environ.get(
-    "SOLATIS_STATE_DIR",
-    str(pathlib.Path.home() / ".claude" / "solatis-state"
-        / "planner-20261225T052046-14fd730f")))
+# read when a check needs them, so the checks of SECURITY.md and ci.yml alone run with neither set
+SCRIPTS_ENV = "MINI_REDIS_SOLATIS_SCRIPTS"
+STATE_DIR_ENV = "MINI_REDIS_SOLATIS_STATE_DIR"
 
 # the checks AC5 names: none of them may carry a blocking finding at the release scan
 NO_BLOCKING_CHECKS = (
@@ -61,6 +57,13 @@ PROMISED_TIME = re.compile(
     re.IGNORECASE)
 
 
+def _required_dir(name):
+    value = os.environ.get(name, "")
+    if not value:
+        pytest.fail("%s is not set: it names a directory this check needs and has no default" % name)
+    return pathlib.Path(value)
+
+
 def _read(path):
     with open(path, encoding="utf-8") as handle:
         return handle.read()
@@ -79,12 +82,13 @@ def _security_text():
 @functools.lru_cache(maxsize=1)
 def _release_scan():
     """Run the release scan once per session; returns (exit code, stdout+stderr, tier results)."""
-    assert SOLATIS_SCRIPTS.is_dir(), "no solatis scripts directory at %s" % SOLATIS_SCRIPTS
+    scripts = _required_dir(SCRIPTS_ENV)
+    assert scripts.is_dir(), "no solatis scripts directory at %s (%s)" % (scripts, SCRIPTS_ENV)
     state = tempfile.mkdtemp(prefix="m005-release-scan-")
     result = subprocess.run(
         [sys.executable, "-m", "skills.planner.shared.security", "scan", "--point", "release",
          "--state-dir", state, "--repo", str(REPO_ROOT)],
-        cwd=SOLATIS_SCRIPTS, capture_output=True, text=True, timeout=600, check=False)
+        cwd=scripts, capture_output=True, text=True, timeout=600, check=False)
     results_path = pathlib.Path(state) / "tier-results.json"
     assert results_path.is_file(), "the release scan wrote no tier-results.json:\n%s%s" % (
         result.stdout[-3000:], result.stderr[-2000:])
@@ -344,8 +348,8 @@ def test_M_005_S5_djzd_unprotected_main_or_reporting_off_is_one_blocked_on_paulo
             % re.escape(base))))
     if not off:
         return
-    ledger = STATE_DIR / "ledger.md"
-    assert ledger.is_file(), "no ledger at %s" % ledger
+    ledger = _required_dir(STATE_DIR_ENV) / "ledger.md"
+    assert ledger.is_file(), "no ledger at %s (%s)" % (ledger, STATE_DIR_ENV)
     blocked = [line for line in _read(ledger).splitlines() if "blocked-on-paulos" in line]
     matching = [line for line in blocked
                 if all(name in line.lower() and command.search(line) for name, command in off)]
