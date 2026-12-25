@@ -30,7 +30,7 @@ PING = b"*1\r\n$4\r\nPING\r\n"
 PONG = b"+PONG\r\n"
 PSYNC = b"*3\r\n$5\r\nPSYNC\r\n$1\r\n?\r\n$2\r\n-1\r\n"
 INFO_REPLICATION = b"*2\r\n$4\r\nINFO\r\n$11\r\nreplication\r\n"
-# one SET k v is these 29 bytes on the stream: the effect is the command, encoded as a RESP array
+# one SET k v is these 27 bytes on the stream: the effect is the command, encoded as a RESP array
 SET_K_V = b"*3\r\n$3\r\nSET\r\n$1\r\nk\r\n$1\r\nv\r\n"
 FULLRESYNC = re.compile(rb"\+FULLRESYNC ([0-9a-f]{40}) (\d+)\r\n\$(\d+)\r\n")
 
@@ -129,6 +129,28 @@ def ask(server, client, data, peers=(), tick=False):
     assert reply is not None
     del client.buf[:len(reply)]
     return reply
+
+
+def send_while_pumping(server, peer, data):
+    # Peer.send blocks in sendall while nothing pumps the leader, so it returns only once the kernel holds
+    # all of data; on macOS the two loopback buffers autotune to 1.55-2.93 MB, and a 2 MiB SET timed out
+    view = memoryview(data)
+    deadline = time.monotonic() + PATIENCE_SECONDS
+    while view:
+        if time.monotonic() > deadline:
+            raise AssertionError("gave up sending %d bytes" % len(data))
+        try:
+            view = view[peer.sock.send(view):]
+        except BlockingIOError:
+            pass
+        pump(server, times=1)
+
+
+def small_receive_buffer(sock):
+    # pinned so the kernel cannot autotune it: left alone, a never-read follower took about 1.4-2.6 MB of a
+    # 4 MiB snapshot on macOS, which is past the 2 MiB a test needs the leader to still hold
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 65536)
+    return sock
 
 
 def _one_reply(buf):
@@ -256,7 +278,8 @@ def test_M_001_S3_djzd_info_replication_shows_the_follower_with_its_port_and_ack
         assert ask(server, client, command(b"SET", b"k", b"v"), [follower]) == b"+OK\r\n"
         pump_until(server, lambda: len(follower.buf) >= len(SET_K_V), "the SET on the stream", [follower])
         assert bytes(follower.buf) == SET_K_V
-        follower.send(command(b"REPLCONF", b"ACK", b"29"))
+        # the follower ACKs exactly what it read: the offset counts stream bytes, and SET_K_V is all of them
+        follower.send(command(b"REPLCONF", b"ACK", b"%d" % len(SET_K_V)))
         pump(server)
         follower.drain()
         assert bytes(follower.buf) == SET_K_V, "REPLCONF ACK is answered with nothing"
@@ -266,9 +289,10 @@ def test_M_001_S3_djzd_info_replication_shows_the_follower_with_its_port_and_ack
             b"role", b"connected_slaves", b"slave0", b"master_replid", b"master_repl_offset"}, fields
         assert fields[b"role"] == b"master"
         assert fields[b"connected_slaves"] == b"1"
-        assert fields[b"slave0"] == b"ip=127.0.0.1,port=6380,state=online,offset=29,lag=0", fields[b"slave0"]
+        assert fields[b"slave0"] == (
+            b"ip=127.0.0.1,port=6380,state=online,offset=%d,lag=0" % len(SET_K_V)), fields[b"slave0"]
         assert fields[b"master_replid"] == replid
-        assert fields[b"master_repl_offset"] == b"29"
+        assert fields[b"master_repl_offset"] == b"%d" % len(SET_K_V)
 
 
 # --- M-001-S4: a follower's snapshot is exempt from the client write limit ------------------
@@ -282,7 +306,7 @@ def test_M_001_S4_djzd_a_snapshot_past_the_write_limit_arrives_whole_while_a_cli
             store.write(b"big%d" % i, megabyte, keep_ttl=False)
         # 4 MiB of snapshot against a 2 MiB limit and a 1 MiB high-water mark: a follower judged as a
         # client is closed before its sync completes, and one paused at high water never sends its ACK
-        follower, _ = attach(server, connect, read_snapshot=False)
+        follower, _ = attach(server, lambda: small_receive_buffer(connect()), read_snapshot=False)
         pump(server)
         attached = followers(server)
         assert len(attached) == 1, "PSYNC did not attach the connection as a follower"
@@ -334,7 +358,8 @@ def test_M_001_S6_djzd_with_no_follower_a_set_encodes_no_stream_bytes_and_the_of
         follower, _ = attach(server, connect)
         assert ask(server, client, command(b"SET", b"k", b"w"), [follower]) == b"+OK\r\n"
         assert encoded, "the spy saw nothing even with a follower attached"
-        assert info_replication(server, client, peers=[follower])[b"master_repl_offset"] == b"29"
+        assert info_replication(server, client, peers=[follower])[b"master_repl_offset"] == (
+            b"%d" % len(command(b"SET", b"k", b"w")))
 
 
 # --- M-001-S7: the follower buffer limit ----------------------------------------------------
@@ -381,7 +406,11 @@ def _follower_whose_flush_drains_whole_stays_attached_past_one_oversize_write(ca
 
         monkeypatch.setattr(Connection, "flush", flush_whole)
         value = bytes(range(256)) * 8192
-        assert ask(server, client, command(b"SET", b"big", value)) == b"+OK\r\n"
+        # sent while pumping: the leader still dispatches the SET whole, so its 2 MiB is queued at once
+        client.buf.clear()
+        send_while_pumping(server, client, command(b"SET", b"big", value))
+        pump_until(server, lambda: _one_reply(client.buf) is not None, "the 2 MiB SET's reply", [client])
+        assert _one_reply(client.buf) == b"+OK\r\n"
         pump(server)
         assert len(followers(server)) == 1, "a follower that owed nothing after its flush was dropped"
         assert warnings_naming(caplog, follower.sock) == []
