@@ -80,7 +80,8 @@ def _fields(value):
 
 def slave_line(leader, port):
     """The leader's slaveN fields whose port= is this follower's listening port, or None."""
-    # never slave0: which N a follower gets depends on attach order, which no test here controls
+    # never slave0: followers are listed in connection-id order, and which id a follower gets is not
+    # something any test here controls, so the line is found by its port
     for name, value in leader.info("replication").items():
         if re.fullmatch(r"slave\d+", name):
             fields = _fields(value)
@@ -210,8 +211,8 @@ def test_M_002_S2_djzd_every_write_command_reaches_two_followers_and_their_offse
     leader.pexpire("a", 90000)
     leader.set("e", "7")
     leader.pexpireat("e", int(time.time() * 1000) + 100000)
-    assert leader.incr("d") == 6
-    assert leader.decr("d") == 5
+    assert leader.execute_command("INCR", "d") == 6
+    assert leader.execute_command("DECR", "d") == 5
     leader.lpush("l", "a", "b")
     leader.rpush("l", "c", "d")
     assert leader.lpop("l") == b"b"
