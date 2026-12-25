@@ -1399,12 +1399,13 @@ class Server:
 
     def _close_stale_followers(self) -> None:
         for conn in self._followers.stale(time.monotonic()):
-            # both limits named, since the line cannot tell which one this follower was held to: a
-            # follower still loading its snapshot gets SYNC_TIMEOUT_FACTOR link timeouts
+            # the limit this follower was held to: one still loading its snapshot gets
+            # SYNC_TIMEOUT_FACTOR link timeouts, so the line names which applied
             logger.warning(
-                "dropping follower %s: no ACK for more than %d seconds, or %d while it had not "
-                "acknowledged its snapshot", conn.addr, replication.LINK_TIMEOUT_SECONDS,
-                replication.LINK_TIMEOUT_SECONDS * replication.SYNC_TIMEOUT_FACTOR)
+                "dropping follower %s: no ACK for more than %d seconds%s", conn.addr,
+                self._followers.ack_timeout(conn),
+                "" if self._followers.ack_timeout(conn) == replication.LINK_TIMEOUT_SECONDS
+                else " while it had not acknowledged its snapshot")
             # _abandon and not _close, as the stalled-command sweep does: one close that raises would
             # leave every follower behind it attached
             self._abandon(conn)

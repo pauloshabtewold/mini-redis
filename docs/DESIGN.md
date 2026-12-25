@@ -186,7 +186,8 @@ quantity already held against a ceiling it may legally reach, and the cap asks w
 is room for one more.
 
 **Refusals are bounded by count.** The first of an episode is a warning, the rest are debug,
-and a short line is written once per thousand (`REFUSALS_PER_LINE`) so a run that never ends still leaves a trace.
+and a short line is written once per thousand (`REFUSALS_PER_LINE`) so a run that never ends
+still leaves a trace.
 A client retrying in a loop is refused as fast as it can connect, and logging writes to
 standard error with a blocking write on the only thread here. A close cannot end an episode:
 a freed slot is what a retrier is waiting for, so with slots turning over one comes between

@@ -46,10 +46,11 @@ ACK_INTERVAL_SECONDS = 1
 HEARTBEAT_INTERVAL_SECONDS = 1
 # ten heartbeats per timeout, so a loaded loop that misses a few is not mistaken for a dead peer
 LINK_TIMEOUT_SECONDS = 10
-# a follower cannot ACK while it decodes the snapshot, and decode time grows with the keyspace and is
-# unmeasured here (the only published snapshot figure is encode, 64 to 78 ms at 100,000 keys), so a
-# follower that has not yet ACKed after its transfer gets this many link timeouts, a minute at the
-# default: far past that figure, and still finite so a follower that died mid-sync gives its slot back
+# a follower cannot ACK while it decodes the snapshot, and decode time grows with the keyspace: the
+# README's figures are 64 to 78 ms to encode and 83 to 94 ms to read back 100,000 keys, and no larger
+# keyspace is measured. so a follower that has not yet ACKed after its transfer gets this many link
+# timeouts, a minute at the default: far past those figures, and still finite so a follower that died
+# mid-sync gives its slot back
 SYNC_TIMEOUT_FACTOR = 6
 # doubling from the first to the cap, reset by a completed sync: the 2 s cap keeps catch-up after a
 # leader restart short and measurable, and the first connect after startup does not wait at all
@@ -214,6 +215,10 @@ class FollowerSet:
         # the module constants read at call time, so a test that monkeypatches them is obeyed
         return [conn for conn in self._followers
                 if now - _state_of(conn).last_ack_at > _ack_timeout(_state_of(conn))]
+
+    def ack_timeout(self, conn: Connection) -> float:
+        # the limit stale() holds this follower to now, for the line that reports a drop
+        return _ack_timeout(_state_of(conn))
 
     def is_syncing(self, conn: Connection) -> bool:
         # true while snapshot bytes are still in the buffer, and until an ACK arrives after the last
