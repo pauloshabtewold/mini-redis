@@ -4,10 +4,11 @@
 
 | version | supported |
 | --- | --- |
-| 0.1.0, the version `pyproject.toml` states | yes |
-| `main` | yes |
+| `main`, which `pyproject.toml` states as 0.1.0 | yes |
+| tags `v1`, `v1.5` and `v1.6` | no |
 
-Fixes land on `main`. There are no backports to older tags.
+Only `main` is supported. The `v1`, `v1.5` and `v1.6` tags also state version 0.1.0 in their
+`pyproject.toml`, but they get no fixes: a fix lands on `main` and is not backported to any tag.
 
 ## Reporting a vulnerability
 
