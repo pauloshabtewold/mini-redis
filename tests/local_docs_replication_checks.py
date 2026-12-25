@@ -65,7 +65,7 @@ def test_M_004_S1_djzd_check_the_front_page_exits_0():
     env = dict(os.environ, SKIP_SUITE="1", SKIP_SDIST="1")
     env.pop("CONTAINER", None)
     result = subprocess.run(["sh", str(FRONT_PAGE)], cwd=REPO_ROOT, env=env,
-                            capture_output=True, text=True, timeout=110)
+                            capture_output=True, text=True, timeout=110, check=False)
     assert result.returncode == 0, "check-the-front-page.sh exited %d:\n%s%s" % (
         result.returncode, result.stdout[-3000:], result.stderr[-1000:])
     assert "FRONT PAGE CLEAN" in result.stdout
@@ -98,7 +98,7 @@ def test_M_004_S3_djzd_built_sdist_contains_replication_doc_and_every_linked_fil
                    capture_output=True, timeout=60)
     dist = tmp_path / "dist"
     built = subprocess.run([str(python), "-m", "build", "--sdist", "--outdir", str(dist), str(REPO_ROOT)],
-                           capture_output=True, text=True, timeout=90)
+                           capture_output=True, text=True, timeout=90, check=False)
     assert built.returncode == 0, built.stdout[-2000:] + built.stderr[-2000:]
     tarballs = sorted(dist.glob("*.tar.gz"))
     assert len(tarballs) == 1, tarballs

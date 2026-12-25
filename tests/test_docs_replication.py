@@ -18,7 +18,7 @@ MEASUREMENTS = REPO_ROOT / "docs" / "MEASUREMENTS.md"
 # holding each one, so a new block carrying one would be run in place of the block it was meant for
 FRONT_PAGE_ANCHORS = ("python3 -m venv", "$ redis-cli", "pytest", "python -m build", "docker build")
 
-FENCE = re.compile(r"```(\w*)\n(.*?)```", re.S)
+FENCE = re.compile(r"```(\w*)\n(.*?)```", re.DOTALL)
 TIME_UNITS = {
     "ns": 1e-9, "µs": 1e-6, "μs": 1e-6, "us": 1e-6, "microseconds": 1e-6, "microsecond": 1e-6,
     "ms": 1e-3, "milliseconds": 1e-3, "millisecond": 1e-3, "s": 1.0, "seconds": 1.0, "second": 1.0,
@@ -106,7 +106,7 @@ def figure_blocks(prose):
 def readme_links(text):
     links = []
     for target in re.findall(r"\]\(([^)]+)\)", text):
-        if target.startswith("#") or "://" in target or target.startswith("mailto:"):
+        if target.startswith(("#", "mailto:")) or "://" in target:
             continue
         links.append(target.split("#", 1)[0])
     return links
