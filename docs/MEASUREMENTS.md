@@ -123,7 +123,10 @@ image once before `compose up`, and the published run is the cold-cache run afte
 The bench and live-run captures were taken at `15ab7bb` and `0eb0160`. The later commit
 `a169fa3` changes only when the leader labels a follower `online` and adds the drop of a
 follower that sends a malformed `REPLCONF`, with the data path unchanged; the `INFO` captures
-were retaken at `a169fa3`.
+were retaken at `a169fa3`. The two code commits after it leave the data path alone as well:
+`0c0560b` computes a follower's backlog once with the same result, and `59a7baf` refuses a
+`PSYNC` past eight attached followers before any encode, with the snapshot, the stream and the
+apply unchanged for the one and two followers measured.
 
 The replication captures, every raw sample, every `redis-benchmark` output, the `INFO`
 transcripts and the live run's transcript, are kept with the project's working records outside
