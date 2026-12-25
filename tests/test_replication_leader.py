@@ -98,10 +98,16 @@ def parse_fullresync(buf):
     return replid, offset, bytes(buf[start:start + length]), start + length
 
 
-def attach(server, connect, listening_port=None, read_snapshot=True):
-    """A raw follower: optional REPLCONF listening-port, then PSYNC ? -1, then the snapshot."""
+def attach(server, connect, listening_port=None, read_snapshot=True, leader_side=None):
+    """A raw follower: optional REPLCONF listening-port, then PSYNC ? -1, then the snapshot.
+
+    leader_side, if given, is called with the leader's end of the connection once it is accepted and
+    before PSYNC, so a socket option set there is in place before the first snapshot byte is sent.
+    """
     peer = Peer(connect())
     pump(server)
+    if leader_side is not None:
+        _on_leader_end(server, peer, leader_side)
     if listening_port is not None:
         # the order a real replica uses: REPLCONF before PSYNC, while the connection is still a client
         peer.send(command(b"REPLCONF", b"listening-port", b"%d" % listening_port))
@@ -144,6 +150,24 @@ def send_while_pumping(server, peer, data):
         except BlockingIOError:
             pass
         pump(server, times=1)
+
+
+def _on_leader_end(server, peer, setup):
+    # found by the address the leader accepted; a dup of its descriptor reaches the same socket, and is the
+    # only thing closed here, so the leader's own socket object is never touched
+    address = peer.sock.getsockname()
+    ends = [c for c in server._connections if tuple(c.addr) == address]
+    assert len(ends) == 1, "the leader has not accepted %r" % (address,)
+    with socket.fromfd(ends[0].fileno(), socket.AF_INET, socket.SOCK_STREAM) as sock:
+        setup(sock)
+
+
+def small_send_buffer(sock):
+    # the leader's end, pinned for the same reason: on Linux the accepted loopback socket's send buffer was
+    # already 2626560 bytes before PSYNC, and it, not the follower's 131072, held most of the 2614080 bytes
+    # of the 4194470-byte snapshot frame the kernel took on Linux 6.8
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 65536)
+    return sock
 
 
 def small_receive_buffer(sock):
@@ -306,7 +330,10 @@ def test_M_001_S4_djzd_a_snapshot_past_the_write_limit_arrives_whole_while_a_cli
             store.write(b"big%d" % i, megabyte, keep_ttl=False)
         # 4 MiB of snapshot against a 2 MiB limit and a 1 MiB high-water mark: a follower judged as a
         # client is closed before its sync completes, and one paused at high water never sends its ACK
-        follower, _ = attach(server, lambda: small_receive_buffer(connect()), read_snapshot=False)
+        # both ends' kernel buffers are pinned, so the leader's write buffer keeps the snapshot less what
+        # two pinned buffers hold (under 0.5 MB measured on Linux and macOS), not less what autotuning allowed
+        follower, _ = attach(server, lambda: small_receive_buffer(connect()), read_snapshot=False,
+                             leader_side=small_send_buffer)
         pump(server)
         attached = followers(server)
         assert len(attached) == 1, "PSYNC did not attach the connection as a follower"

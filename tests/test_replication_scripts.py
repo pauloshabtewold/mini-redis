@@ -46,7 +46,10 @@ def _bin_without(directory, *missing):
             continue
         for name in os.listdir(source):
             target = directory / name
-            if name in missing or target.exists():
+            # lexists, not exists: exists() follows the link, so a link made to a dangling system link
+            # (/usr/bin/grub-ntldr-img on ubuntu-latest) reads as absent, and /bin, which is /usr/bin on a
+            # merged-/usr system, then names it a second time and symlink_to raises FileExistsError
+            if name in missing or os.path.lexists(target):
                 continue
             target.symlink_to(os.path.join(source, name))
     for name in missing:
