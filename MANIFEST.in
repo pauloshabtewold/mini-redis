@@ -7,3 +7,6 @@ recursive-include tests *.py
 # default glob picks up -- without this the published description carries a dead link
 include docs/DESIGN.md
 include docs/MEASUREMENTS.md
+
+# tests/test_replication_scripts.py imports the bench by path, so the sdist's suite needs it
+include scripts/replication_bench.py

@@ -1,0 +1,37 @@
+# Dev only: the three containers of the replication live run that scripts/replication-live-run.sh
+# drives. Not a deployment: there is no authentication, no restart policy and no failover, and
+# every port is published on 127.0.0.1 alone.
+#
+# One image built from the repository's Dockerfile; each server is its own container with its
+# own named volume, so a follower killed and started again keeps nothing it did not save.
+name: mini-redis-replication
+
+x-server: &server
+  build: .
+  image: mini-redis-replication:dev
+
+services:
+  leader:
+    <<: *server
+    command: ["python", "server.py", "--host", "0.0.0.0", "--snapshot-path", "/data/dump.mrdb"]
+    ports: ["127.0.0.1:7001:6379"]
+    volumes: ["leader-data:/data"]
+
+  follower1:
+    <<: *server
+    command: ["python", "server.py", "--host", "0.0.0.0", "--snapshot-path", "/data/dump.mrdb",
+              "--replicaof", "leader:6379"]
+    ports: ["127.0.0.1:7002:6379"]
+    volumes: ["follower1-data:/data"]
+
+  follower2:
+    <<: *server
+    command: ["python", "server.py", "--host", "0.0.0.0", "--snapshot-path", "/data/dump.mrdb",
+              "--replicaof", "leader:6379"]
+    ports: ["127.0.0.1:7003:6379"]
+    volumes: ["follower2-data:/data"]
+
+volumes:
+  leader-data:
+  follower1-data:
+  follower2-data:
