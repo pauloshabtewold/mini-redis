@@ -18,8 +18,9 @@ class Kind(enum.StrEnum):
     """What a command IS, not what it does to replication.
 
     READ, WRITE and OTHER describe the command itself, for documentation
-    and for whatever reads the tag -- which today is the test suite and
-    nothing else. The rate limiter was the reason this sentence once said
+    and for whatever reads the tag: the test suite, and a follower's
+    read-only refusal, which answers READONLY to a client's WRITE through
+    is_write_command below. The rate limiter was the reason this sentence once said
     "for the rate limiter's exemption", and it is not: the limiter counts
     every command and exempts by Connection.role, because what earns an
     exemption is being this process's own replication link rather than
@@ -29,8 +30,8 @@ class Kind(enum.StrEnum):
 
     An enum rather than a plain string so a typo is an AttributeError at
     the line that has it, and a StrEnum so a value could be rendered
-    without conversion -- which, like the tag itself, nothing outside the
-    tests does: no reply carries a kind and no log line names one.
+    without conversion -- which nothing does: no reply carries a kind and
+    no log line names one.
     """
 
     READ = "read"
@@ -67,6 +68,19 @@ def wrong_arity(name: bytes) -> bytes:
     return resp.encode_error(b"ERR wrong number of arguments for '" + name.lower() + b"' command")
 
 
+def _arity_ok(cmd: Command, argv: list[bytes]) -> bool:
+    # positive arity is exact, negative a minimum, both counting the name; an upper bound is the
+    # handler's own check. one helper for dispatch and is_write_command, so the two cannot drift
+    return len(argv) == cmd.arity if cmd.arity >= 0 else len(argv) >= -cmd.arity
+
+
+def is_write_command(argv: list[bytes]) -> bool:
+    # true only past the arity check, because Redis checks arity before the read-only rule: a
+    # malformed write gets the same arity error from a follower as from a leader
+    cmd = COMMANDS.get(argv[0].upper())
+    return cmd is not None and cmd.kind is Kind.WRITE and _arity_ok(cmd, argv)
+
+
 def dispatch(store: Store, conn: Any, argv: list[bytes]) -> Reply:
     canonical = argv[0].upper()
     cmd = COMMANDS.get(canonical)
@@ -76,10 +90,7 @@ def dispatch(store: Store, conn: Any, argv: list[bytes]) -> Reply:
         name = argv[0].replace(b"\r", b" ").replace(b"\n", b" ")
         return resp.encode_error(b"ERR unknown command '" + name + b"'"), []
 
-    # positive arity is exact, negative a minimum, both counting the name; an upper bound is the
-    # handler's own check
-    ok = len(argv) == cmd.arity if cmd.arity >= 0 else len(argv) >= -cmd.arity
-    if not ok:
+    if not _arity_ok(cmd, argv):
         return wrong_arity(cmd.name), []
 
     # WRONGTYPE is the store's fact and the dispatcher's reply, so no handler can forget it: a

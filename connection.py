@@ -6,8 +6,22 @@ import fcntl
 import itertools
 import socket
 import termios
+from typing import Protocol
 
 import resp
+
+
+class ReplicationState(Protocol):
+    """The fields of `replication.FollowerState` that this module's readers may name.
+
+    Structural, so connection.py types the slot without importing the module that fills it.
+    """
+
+    listening_port: int | None
+    ack_offset: int
+    last_ack_at: float
+    stream_bytes_queued: int
+
 
 # One recv() per readable event, never a loop
 RECV_SIZE = 65536
@@ -35,12 +49,15 @@ class Role(enum.StrEnum):
     test classifies the link as an ordinary client, which then rate-limits
     the process's own replication stream with no error anywhere.
 
-    StrEnum so a value can be rendered without conversion, which nothing
-    does today: INFO's one `role:` field is the replication role, a
-    constant, and `commands/server.py` says beside it that the two
-    vocabularies are disjoint. No log line here names a connection's role
-    either. The enum is what makes a typo an AttributeError at the line
-    that has it; the str is for a reader that does not exist yet.
+    replication.FollowerSet sets FOLLOWER on an accepted connection that
+    sends PSYNC, the leader link is built as LEADER_LINK, and the server
+    routes events by these values with three-value checks. StrEnum so a
+    value can be rendered without conversion, which nothing does: INFO's
+    `role:` field reads Server.replication_role, `master` or `slave`, and
+    never renders a Role, so the two vocabularies stay disjoint as
+    `commands/server.py` says beside HELLO. No log line names a
+    connection's role either. The enum is what makes a typo an
+    AttributeError at the line that has it.
     """
 
     CLIENT = "client"
@@ -103,8 +120,8 @@ class Connection:
         self.role = role
         # filled and interpreted only by their owning module
         self.rate_limit_state = None
-        self.replication_state = None
-        # untyped like the two above, so this module gains no import for what fills it: a handler
+        self.replication_state: ReplicationState | None = None
+        # untyped like rate_limit_state, so this module gains no import for what fills it: a handler
         # may read the named public attributes of what is here and nothing else, no method calls
         self.server = None
 

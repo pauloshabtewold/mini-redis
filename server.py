@@ -13,9 +13,11 @@ import time
 from collections.abc import Callable
 
 import commands
+import commands.server
 import persistence
 import resp
 import ratelimit
+import replication
 from connection import BatchProtocolError, Connection, Role, unread_in_kernel
 from event_loop import EventLoop
 from store import Store
@@ -83,6 +85,10 @@ DEFAULT_RATE_LIMIT = 0
 # the window the limit is counted over. a duration, so time.monotonic() deals in it and not the
 # wall clock the expiry deadlines use
 DEFAULT_RATE_LIMIT_WINDOW_SECONDS = 1
+# the most unsent replication stream one follower may hold before it is dropped to full-resync, 0
+# removing the cap. 256 MiB is Redis's replica hard limit and four times the largest legal value, so
+# no single write can trip it alone, which a 64 MiB cap would on one SET at --max-value-size
+DEFAULT_FOLLOWER_BUFFER_LIMIT = 256 * 1024 * 1024
 # the reference's own numbers, read off 7.2.7's expire.c:109-111: 20 keys a pass and a 1 ms budget
 # its 25 per cent is not reused -- SWEEP_RELOOP_THRESHOLD below is a share of the sample, not of a tick
 SWEEP_SAMPLE_SIZE = 20
@@ -149,6 +155,9 @@ _WINDOW_TAKES_NO_ZERO = "%d is not a window, and --rate-limit 0 is what disables
 # terse and lowercase after the code, like every other error here, and it names no figure:
 # the limit is the operator's configuration and not the client's business
 _RATE_LIMITED = b"ERR rate limit exceeded"
+# what _intercept_replication answers for PSYNC: a sentinel and not a third bool, so the loop's one
+# test for it reads as what it means
+_STOP_BATCH = object()
 
 
 # a value that is not an int gets past every check below, because they are all orderings:
@@ -289,6 +298,10 @@ def _write_buffer_limit(value: str) -> int:
 
 def _write_buffer_high_water(value: str) -> int:
     return _numeric_limit(value, "write buffer high water", "bytes")
+
+
+def _follower_buffer_limit(value: str) -> int:
+    return _numeric_limit(value, "follower buffer limit", "bytes")
 
 
 def _write_buffer_low_water(value: str) -> int:
@@ -562,6 +575,19 @@ def build_arg_parser() -> argparse.ArgumentParser:
              f" {DEFAULT_WRITE_BUFFER_LOW_WATER} ({DEFAULT_WRITE_BUFFER_LOW_WATER // 1024} KiB)",
     )
     parser.add_argument(
+        "--follower-buffer-limit",
+        type=_follower_buffer_limit,
+        default=DEFAULT_FOLLOWER_BUFFER_LIMIT,
+        metavar="BYTES",
+        help="drop a follower whose unsent replication stream exceeds BYTES once the kernel has "
+             "taken what it will; the follower reconnects and full-resyncs. the snapshot a full "
+             "sync sends is not counted, and a follower is exempt from --write-buffer-limit and "
+             "the water marks, which would close or pause it on a large snapshot. two stalled "
+             "followers can hold twice BYTES of this server's memory. 0 means no limit, and "
+             f"nothing is dropped for it; the default is {DEFAULT_FOLLOWER_BUFFER_LIMIT}"
+             f" ({DEFAULT_FOLLOWER_BUFFER_LIMIT // (1024 * 1024)} MiB)",
+    )
+    parser.add_argument(
         "--incomplete-command-timeout",
         type=_incomplete_command_timeout,
         default=DEFAULT_INCOMPLETE_COMMAND_TIMEOUT_SECONDS,
@@ -631,6 +657,7 @@ class Server:
         # 16, and a fourteen-positional call raised TypeError. no caller here passes that many
         rate_limit: int = DEFAULT_RATE_LIMIT,
         rate_limit_window: int = DEFAULT_RATE_LIMIT_WINDOW_SECONDS,
+        follower_buffer_limit: int = DEFAULT_FOLLOWER_BUFFER_LIMIT,
     ) -> None:
         # checked here as well as in the parser, because Server is built directly by tests and by anything
         # embedding it: a negative limit would close every connection after its first reply instead
@@ -680,10 +707,16 @@ class Server:
         self.incomplete_command_timeout = incomplete_command_timeout
         _check_host(host, "host")
         self.host = host
+        # per follower, and judged against unsent stream bytes only, after a flush attempt
+        _check_not_negative(follower_buffer_limit, "follower_buffer_limit")
+        self.follower_buffer_limit = follower_buffer_limit
         # the last validation before self._loop, so every refusal here lands before the selector opens
         # and leaks no descriptor for the caller to close
         self._store = _load_initial_store(snapshot_path, ignore_snapshot, snapshot_interval)
         self._connections: set[Connection] = set()
+        # inbound followers stay in _connections as well, so the connection cap, the stalled-command
+        # sweep and the shutdown drain treat them as the accepted sockets they are
+        self._followers = replication.FollowerSet()
         self._loop = EventLoop(
             self._on_accept, self._on_readable, self._on_writable, SELECT_TIMEOUT_SECONDS
         )
@@ -751,6 +784,16 @@ class Server:
         # every command the loop answered, a rate-limit refusal included: counting only what reached a
         # handler would make a limited client look idle. not the reference's rule, and DESIGN.md says so
         return self._total_commands_processed
+
+    @property
+    def replication_role(self) -> bytes:
+        # the replication role INFO and HELLO report, which is not any Connection's Role
+        return commands.server.REPLICATION_ROLE
+
+    @property
+    def replication_info(self) -> list[bytes]:
+        # already shaped as INFO lines, because a handler may read this slot and call nothing on it
+        return [b"role:" + self.replication_role] + self._followers.info_lines(time.monotonic())
 
     @property
     def armed_snapshot_interval(self) -> int:
@@ -924,6 +967,8 @@ class Server:
             logger.exception("closing %s failed; abandoning it", conn.addr)
             # the connection cannot be tracked any more, so drop it and take the descriptor back
             self._connections.discard(conn)
+            if conn.role is Role.FOLLOWER:
+                self._followers.detach(conn)
             # _close clears this on its happy path, so reaching here means it raised first and the slot still
             # points at this Server
             conn.server = None
@@ -943,6 +988,9 @@ class Server:
 
     def _read_and_dispatch(self, conn: Connection) -> None:
         if not conn.receive():
+            if conn.role is Role.FOLLOWER and not self._draining:
+                self._lose_follower(conn)
+                return
             if self._draining and conn.write_buffer:
                 # end of input is not a dead peer: a half-closed client is still reading,
                 # and closing it discards the replies the drain exists to deliver
@@ -986,46 +1034,114 @@ class Server:
         self._dispatch_batch(conn, parsed_commands)
 
     def _dispatch_batch(self, conn: Connection, parsed_commands: list[list[bytes]]) -> None:
-        # every command take_commands() returns is dispatched: readiness re-reports
-        # unread socket bytes, not parsed commands, so a leftover is never revisited
-        for argv in parsed_commands:
-            # at the top of the loop, so a rate-limit refusal counts: this is commands answered,
-            # which is what INFO publishes it as
-            self._total_commands_processed += 1
-            # guarded because the arguments are built before the call and this is the hot loop; the name
-            # is cut and arguments counted. above the guard, never between it and the call: a test cuts both
-            if logger.isEnabledFor(logging.DEBUG):
-                logger.debug("connection %d: %r with %d argument%s", conn.id, argv[0][:32], len(argv) - 1, "" if len(argv) == 2 else "s")
-            # inside the per-command loop, like --write-buffer-limit: one recv carries a batch, so a
-            # per-event check would charge thousands of pipelined commands one unit
-            if not self._rate_limit_permits(conn):
-                # queued and fallen THROUGH to the size check, never continued past it: a refused flood is
-                # bytes too, and with a continue the peak went 283,953 past a 100-byte limit
-                conn.queue(resp.encode_error(_RATE_LIMITED))
-            else:
-                response, effects = commands.dispatch(self._store, conn, argv)
-                # drained once per command and before the reply, so an INCR that lazily expired its key is
-                # preceded by the DEL. both lists are discarded -- nothing consumes an effect
-                self._store.take_effects()
-                conn.queue(response)
-            # here as well as after the batch, or it bounds only what survives the flush and not the peak:
-            # one recv of pipelined GETs would queue the whole batch before anything throttled
-            queued = len(conn.write_buffer)
-            if ((self.write_buffer_limit and queued > self.write_buffer_limit)
-                    or (self.write_buffer_high_water and queued > self.write_buffer_high_water)):
-                # drained before it is judged: a reader can outrun any limit on a long enough pipeline, and
-                # both comparisons only trigger the flush -- _flush's own > decides
-                self._flush(conn)
-                if conn.closed:
+        # every follower given stream bytes by this batch, flushed once when it ends however it ends:
+        # a follower is judged against its cap only after a flush attempt, and a follower that never
+        # turns writable is never flushed by the loop
+        fed: set[Connection] = set()
+        try:
+            # every command take_commands() returns is dispatched: readiness re-reports
+            # unread socket bytes, not parsed commands, so a leftover is never revisited
+            for argv in parsed_commands:
+                # at the top of the loop, so a rate-limit refusal counts: this is commands answered,
+                # which is what INFO publishes it as
+                self._total_commands_processed += 1
+                # guarded because the arguments are built before the call and this is the hot loop; the name
+                # is cut and arguments counted. above the guard, never between it and the call: a test cuts both
+                if logger.isEnabledFor(logging.DEBUG):
+                    logger.debug("connection %d: %r with %d argument%s", conn.id, argv[0][:32], len(argv) - 1, "" if len(argv) == 2 else "s")
+                # ahead of the rate limiter and outside the registry: these change a connection's role
+                # and need server state, which a handler may not reach
+                intercepted = self._intercept_replication(conn, argv)
+                if intercepted is _STOP_BATCH:
                     return
-        # one flush for the batch, not one per command: N replies concatenate and N syscalls buy nothing
+                if intercepted:
+                    continue
+                # inside the per-command loop, like --write-buffer-limit: one recv carries a batch, so a
+                # per-event check would charge thousands of pipelined commands one unit
+                if not self._rate_limit_permits(conn):
+                    # queued and fallen THROUGH to the size check, never continued past it: a refused flood is
+                    # bytes too, and with a continue the peak went 283,953 past a 100-byte limit
+                    conn.queue(resp.encode_error(_RATE_LIMITED))
+                else:
+                    response, effects = commands.dispatch(self._store, conn, argv)
+                    # drained once per command, and streamed ahead of the handler's own effects, so an INCR
+                    # that lazily expired its key reaches every follower behind the DEL for it
+                    expired = self._store.take_effects()
+                    # tested first so a leader nobody follows builds no list per command
+                    if self._followers.attached:
+                        fed.update(self._followers.propagate(expired + effects))
+                    conn.queue(response)
+                # here as well as after the batch, or it bounds only what survives the flush and not the peak:
+                # one recv of pipelined GETs would queue the whole batch before anything throttled
+                queued = len(conn.write_buffer)
+                if ((self.write_buffer_limit and queued > self.write_buffer_limit)
+                        or (self.write_buffer_high_water and queued > self.write_buffer_high_water)):
+                    # drained before it is judged: a reader can outrun any limit on a long enough pipeline, and
+                    # both comparisons only trigger the flush -- _flush's own > decides
+                    self._flush(conn)
+                    if conn.closed:
+                        return
+            # one flush for the batch, not one per command: N replies concatenate and N syscalls buy nothing
+            self._flush(conn)
+        finally:
+            self._flush_followers(fed)
+
+    def _intercept_replication(self, conn: Connection, argv: list[bytes]) -> object:
+        # falsy when the command is an ordinary one for the dispatcher, True when it was answered here,
+        # _STOP_BATCH when nothing after it in the batch may be dispatched
+        name = argv[0].upper()
+        if conn.role is Role.FOLLOWER:
+            # a follower sends ACKs and nothing else that is answered: a reply would land in the
+            # stream it is reading, so anything else is counted and dropped
+            if name == b"REPLCONF":
+                self._followers.handle_replconf(conn, argv, time.monotonic())
+            return True
+        if name == b"PSYNC":
+            self._attach_follower(conn)
+            # the stream starts right after the snapshot, so a command pipelined behind PSYNC would
+            # be answered into it
+            return _STOP_BATCH
+        if name == b"REPLCONF":
+            reply = self._followers.handle_replconf(conn, argv, time.monotonic())
+            if reply is not None:
+                conn.queue(reply)
+            return True
+        return False
+
+    def _flush_followers(self, followers) -> None:
+        # each through _guard, so one follower whose flush raises is closed alone and the command that
+        # fed it still gets its reply
+        for follower in followers:
+            self._guard(follower, self._flush)
+
+    def _attach_follower(self, conn: Connection) -> None:
+        sync = self._followers.attach(conn, self._store, time.monotonic())
+        logger.info("connection %d from %s is a follower; full sync of %d bytes queued",
+                    conn.id, conn.addr, len(sync))
+        conn.queue(sync)
+        # the client rules stop here: a paused follower cannot send the ACKs that keep it attached
+        self._loop.set_read_interest(conn, True)
+        conn.incomplete_since = None
         self._flush(conn)
+
+    def _lose_follower(self, conn: Connection) -> None:
+        # one line naming why, so a follower that died mid-sync is told apart from one that left later
+        reason = ("connection lost during sync" if self._followers.is_syncing(conn)
+                  else "connection lost")
+        logger.warning("dropping follower %s: %s", conn.addr, reason)
+        self._close(conn)
 
     def _flush(self, conn: Connection) -> None:
         if conn.closed:
             return
         if not conn.flush():
+            if conn.role is Role.FOLLOWER:
+                self._lose_follower(conn)
+                return
             self._close(conn)
+            return
+        if conn.role is Role.FOLLOWER:
+            self._judge_follower(conn)
             return
         # checked after the send, so it measures what the kernel would not take. it closes rather than
         # throttles: refusing to read a client that has stopped reading cannot slow it down
@@ -1054,11 +1170,27 @@ class Server:
         # loop at full CPU without dropping a reply
         self._loop.set_write_interest(conn, bool(conn.write_buffer))
 
+    def _judge_follower(self, conn: Connection) -> None:
+        # after the send, so the backlog is what the kernel refused, and before any client rule: the
+        # snapshot alone can pass --write-buffer-limit, and pausing reads would starve the ACKs
+        limit = self.follower_buffer_limit
+        if limit and self._followers.backlog(conn) > limit:
+            logger.warning(
+                "dropping follower %s: %d bytes of unsent replication stream exceeds the "
+                "--follower-buffer-limit of %d bytes; it will reconnect and full-resync",
+                conn.addr, self._followers.backlog(conn), limit)
+            self._close(conn)
+            return
+        self._loop.set_write_interest(conn, bool(conn.write_buffer))
+
     def _close(self, conn: Connection) -> None:
         # idempotent, because the protocol-error path closes twice: a second unregister would raise
         # inside _guard's own recovery, which is the one escape that takes the process with it
         if conn.closed:
             return
+        # a three-value check: only an inbound follower is in the set, never this process's own link
+        if conn.role is Role.FOLLOWER:
+            self._followers.detach(conn)
         # taken before anything touches the socket and only while the drain accounts: a close over a
         # non-empty queue is a reset. read off, not asked of the kernel, whose answer is not portable
         if self._counting_unread_at_close:
@@ -1090,6 +1222,23 @@ class Server:
             self._next_snapshot_at = time.monotonic() + self.snapshot_interval
         if self.incomplete_command_timeout:
             self._guard_task("incomplete command sweep", self._close_stalled_commands)
+        if self._followers.attached:
+            self._guard_task("replication heartbeat", self._send_heartbeat)
+        self._guard_task("stale follower check", self._close_stale_followers)
+
+    def _send_heartbeat(self) -> None:
+        # the PING streams like any effect, so it advances the offset and reaches every follower in order
+        if self._followers.due_heartbeat(time.monotonic()):
+            self._flush_followers(self._followers.propagate([[b"PING"]]))
+
+    def _close_stale_followers(self) -> None:
+        for conn in self._followers.stale(time.monotonic()):
+            logger.warning(
+                "dropping follower %s: no ACK for more than %d seconds", conn.addr,
+                replication.LINK_TIMEOUT_SECONDS)
+            # _abandon and not _close, as the stalled-command sweep does: one close that raises would
+            # leave every follower behind it attached
+            self._abandon(conn)
 
     def _close_stalled_commands(self) -> None:
         now = time.monotonic()
@@ -1116,8 +1265,8 @@ class Server:
                     break
         finally:
             # in a finally, not the loop's last line: a pass that raises would leave an earlier pass's DELs on
-            # the queue for the next command to be blamed for
-            self._store.take_effects()
+            # the queue for the next command to be blamed for. streamed after the sweep that removed them
+            self._flush_followers(self._followers.propagate(self._store.take_effects()))
 
     def _save_snapshot(self) -> None:
         # runs whether or not the keyspace changed -- no dirty counter, so a save is a flat interval cost
@@ -1373,6 +1522,7 @@ def _parse_and_run(argv) -> None:
             incomplete_command_timeout=args.incomplete_command_timeout,
             rate_limit=args.rate_limit,
             rate_limit_window=args.rate_limit_window,
+            follower_buffer_limit=args.follower_buffer_limit,
             host=args.host,
         )
     except persistence.SnapshotError as exc:
