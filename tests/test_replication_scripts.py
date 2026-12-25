@@ -279,6 +279,20 @@ def test_M_003_S5_djzd_follower_link_never_up_exits_1_naming_it_and_leaves_no_se
             os.kill(int(server["pid"]), 0)
 
 
+# a quoted "[host:]published:container" mapping, which is the form every ports: entry of the compose
+# file takes; volumes ("leader-data:/data") and command arguments ("leader:6379") never match it
+PORT_MAPPING = re.compile(r"""["']((?:\d{1,3}(?:\.\d{1,3}){3}:)?\d+:\d+)["']""")
+
+
+def _assert_ports_only_on_loopback(text):
+    # exactly three, so a parse that finds nothing cannot pass vacuously, and a mapping without a
+    # host binds every interface, so "6380:6379" fails the same way "0.0.0.0:7004:6379" does
+    published = PORT_MAPPING.findall(text)
+    assert len(published) == 3, "expected the three servers' port mappings, found %r" % published
+    assert all(p.startswith("127.0.0.1:") for p in published), (
+        "a port is published beyond 127.0.0.1: %r" % published)
+
+
 # M-003-S1-djzd: the live run itself needs Docker and is not started here; this pins the
 # compose file it brings up and that the script parses as POSIX sh
 def test_M_003_S1_djzd_compose_file_and_live_run_script_are_well_formed():
@@ -297,8 +311,7 @@ def test_M_003_S1_djzd_compose_file_and_live_run_script_are_well_formed():
         assert re.search(r"(?m)^\s+%s:\s*$" % service, text), "no %s service" % service
     for port in (7001, 7002, 7003):
         assert re.search(r"127\.0\.0\.1:%d:\d+" % port, text), "port %d not published on 127.0.0.1" % port
-    published = re.findall(r"""(?m)^\s*-\s*["']?([^"'\s]+:\d+)["']?\s*$""", text)
-    assert all(p.startswith("127.0.0.1:") for p in published if re.fullmatch(r"[\d.:]+", p)), published
+    _assert_ports_only_on_loopback(text)
     assert len(re.findall(r"--replicaof\W+leader:6379", text)) == 2, "both followers replicate leader:6379"
     assert len(re.findall(r"--snapshot-path\W+/data/dump\.mrdb", text)) == 3
     for command in re.findall(r"(?m)^\s*command:(.*)$", text):
@@ -310,6 +323,18 @@ def test_M_003_S1_djzd_compose_file_and_live_run_script_are_well_formed():
     assert syntax.returncode == 0, syntax.stderr
 
 
+# the loopback check above, shown to fail: each mutation swaps one real mapping for one that a
+# host other than this one can reach, so the count stays three and only the host is wrong
+@pytest.mark.parametrize("mutation", ["0.0.0.0:7004:6379", "6380:6379"])
+def test_M_003_S1_djzd_a_port_published_beyond_loopback_fails_the_compose_check(mutation):
+    with open(COMPOSE, encoding="utf-8") as fh:
+        text = fh.read()
+    mutated = text.replace("127.0.0.1:7003:6379", mutation)
+    assert mutated != text, "the compose file no longer carries 127.0.0.1:7003:6379 to mutate"
+    with pytest.raises(AssertionError, match="beyond 127.0.0.1"):
+        _assert_ports_only_on_loopback(mutated)
+
+
 def test_M_003_S6_djzd_live_run_without_docker_prints_blocked_and_exits_2(tmp_path):
     env = dict(os.environ, PATH=_bin_without(tmp_path / "bin", "docker"),
                PROOF_DIR=str(tmp_path / "proof"))
@@ -317,3 +342,90 @@ def test_M_003_S6_djzd_live_run_without_docker_prints_blocked_and_exits_2(tmp_pa
                             capture_output=True, text=True, timeout=60, check=False)
     assert result.returncode == 2, result.stdout + result.stderr
     assert "blocked" in (result.stdout + result.stderr).lower()
+
+
+class StubClient:
+    """The five commands keyspace_digest sends, answered from a dict the test owns.
+
+    keyspace maps key -> (type, value, pttl): value is bytes for a string and a list of bytes for a
+    list, and pttl is -1 for no deadline. KEYS answers in the dict's insertion order, so two dicts
+    built in different orders stand in for two servers that hold the same keys in different orders.
+    """
+
+    def __init__(self, keyspace):
+        self.keyspace = keyspace
+
+    def _answer(self, argv):
+        name = argv[0]
+        if name == "KEYS":
+            return list(self.keyspace)
+        if name == "DBSIZE":
+            return len(self.keyspace)
+        kind, value, pttl = self.keyspace[argv[1]]
+        if name == "TYPE":
+            return kind
+        if name == "PTTL":
+            return pttl
+        if name == "GET":
+            assert kind == b"string", "GET sent for a %s key" % kind.decode()
+            return value
+        if name == "LRANGE":
+            assert kind == b"list" and argv[2:] == [0, -1], argv
+            return list(value)
+        raise AssertionError("keyspace_digest sent %r, which this stub does not answer" % (argv,))
+
+    def call(self, *argv):
+        return self._answer(list(argv))
+
+    def pipeline(self, commands):
+        return [self._answer(argv) for argv in commands]
+
+
+DIGEST_BASE = {
+    b"s": (b"string", b"v", -1),
+    b"t": (b"string", b"w", 5000),
+    b"l": (b"list", [b"a", b"b"], -1),
+}
+
+# each a keyspace that differs from DIGEST_BASE in one thing replication must agree on
+DIGEST_DIFFERS = {
+    "changed-value": {**DIGEST_BASE, b"s": (b"string", b"x", -1)},
+    "ttl-added": {**DIGEST_BASE, b"s": (b"string", b"v", 5000)},
+    "ttl-dropped": {**DIGEST_BASE, b"t": (b"string", b"w", -1)},
+    "extra-key": {**DIGEST_BASE, b"u": (b"string", b"v", -1)},
+    "missing-key": {k: v for k, v in DIGEST_BASE.items() if k != b"s"},
+    "list-reordered": {**DIGEST_BASE, b"l": (b"list", [b"b", b"a"], -1)},
+    "list-element-dropped": {**DIGEST_BASE, b"l": (b"list", [b"a"], -1)},
+    "string-became-list": {**DIGEST_BASE, b"s": (b"list", [b"v"], -1)},
+}
+
+
+def test_M_003_digest_is_the_same_for_the_same_keyspace_in_any_order_and_any_deadline(bench):
+    digest, with_ttl, dbsize = bench.keyspace_digest(StubClient(DIGEST_BASE))
+    reordered = dict(reversed(list(DIGEST_BASE.items())))
+    assert list(reordered) != list(DIGEST_BASE), "the reordered keyspace is in the same order"
+    assert bench.keyspace_digest(StubClient(reordered)) == (digest, with_ttl, dbsize)
+    # two servers are read at different instants, so the remaining TTL differs by the read latency;
+    # only whether a key has one goes into the digest
+    later = {**DIGEST_BASE, b"t": (b"string", b"w", 4321)}
+    assert bench.keyspace_digest(StubClient(later)) == (digest, with_ttl, dbsize)
+    assert (with_ttl, dbsize) == (1, 3)
+    assert re.fullmatch(r"[0-9a-f]{64}", digest), digest
+
+
+@pytest.mark.parametrize("case", list(DIGEST_DIFFERS))
+def test_M_003_digest_differs_when_the_keyspace_differs(bench, case):
+    base = bench.keyspace_digest(StubClient(DIGEST_BASE))
+    other = DIGEST_DIFFERS[case]
+    digest, with_ttl, dbsize = bench.keyspace_digest(StubClient(other))
+    assert digest != base[0], "%s left the digest unchanged" % case
+    assert with_ttl == sum(1 for _kind, _value, pttl in other.values() if pttl != -1)
+    assert dbsize == len(other)
+
+
+def test_M_003_digest_a_value_carrying_a_line_boundary_cannot_pass_for_two_keys(bench):
+    # rendered raw, one key whose value holds "\n" plus a second key's whole line joins to exactly
+    # the text two keys give; hex keeps every byte of a key or value inside its own field
+    two_keys = {b"x": (b"string", b"1", -1), b"y": (b"string", b"2", -1)}
+    one_key = {b"x": (b"string", b"1 0\ny string 2", -1)}
+    assert bench.keyspace_digest(StubClient(one_key))[0] != bench.keyspace_digest(StubClient(two_keys))[0]
