@@ -151,24 +151,17 @@ def bench():
     return _load_bench()
 
 
-# M-003-S3-djzd: nearest rank is the sorted sample at 1-based rank ceil(p/100*n)
-@pytest.mark.parametrize("samples, median, p99", [
-    ([7], 7, 7),
-    ([2, 1], 1, 2),
-    (list(range(100, 0, -1)), 50, 99),
-    ([5] * 10, 5, 5),
-], ids=["one-sample", "two-samples", "one-to-a-hundred", "ten-fives"])
-def test_M_003_S3_djzd_nearest_rank_median_and_p99(bench, samples, median, p99):
+def _nearest_rank_median_and_p99(bench, samples, median, p99):
     assert bench.nearest_rank(samples, 50) == median
     assert bench.nearest_rank(samples, 99) == p99
 
 
-def test_M_003_S3_djzd_nearest_rank_refuses_an_empty_list(bench):
+def _nearest_rank_refuses_an_empty_list(bench):
     with pytest.raises(ValueError):
         bench.nearest_rank([], 50)
 
 
-def test_M_003_S3_djzd_every_printed_figure_carries_its_sample_count(quick_run):
+def _every_printed_figure_carries_its_sample_count(quick_run):
     _cwd, _out, result, _elapsed = quick_run
     assert result.returncode == 0, result.stdout + result.stderr
     figure_lines = [line for line in result.stdout.splitlines()
@@ -181,6 +174,27 @@ def test_M_003_S3_djzd_every_printed_figure_carries_its_sample_count(quick_run):
                     for a, b in count.findall(line)}
     assert QUICK_DELAY_SAMPLES in delay_counts, (
         "no delay figure carries its %d-sample count:\n%s" % (QUICK_DELAY_SAMPLES, result.stdout))
+
+
+# M-003-S3-djzd: nearest rank is the sorted sample at 1-based rank ceil(p/100*n); one
+# function for the scenario, each case its own parameter, and only the printed-figures case
+# asks for the --quick run
+@pytest.mark.parametrize("case", [
+    "one-sample", "two-samples", "one-to-a-hundred", "ten-fives", "empty-list", "printed-figures",
+])
+def test_M_003_S3_djzd_nearest_rank_and_printed_sample_counts(request, case):
+    rank_cases = {
+        "one-sample": ([7], 7, 7),
+        "two-samples": ([2, 1], 1, 2),
+        "one-to-a-hundred": (list(range(100, 0, -1)), 50, 99),
+        "ten-fives": ([5] * 10, 5, 5),
+    }
+    if case in rank_cases:
+        _nearest_rank_median_and_p99(request.getfixturevalue("bench"), *rank_cases[case])
+    elif case == "empty-list":
+        _nearest_rank_refuses_an_empty_list(request.getfixturevalue("bench"))
+    else:
+        _every_printed_figure_carries_its_sample_count(request.getfixturevalue("quick_run"))
 
 
 def test_M_003_S4_djzd_quick_run_without_redis_benchmark_writes_the_capture(quick_run):
