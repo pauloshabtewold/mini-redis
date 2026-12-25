@@ -223,8 +223,10 @@ def _s3_hello_and_info(stack, caplog, monkeypatch, capsys):
     hello = ask(f.server, f.client, command(b"HELLO"), f.fake)
     assert b"$4\r\nrole\r\n$7\r\nreplica\r\n" in hello, hello
 
-    # one SET k v is 29 bytes on the stream, so the follower's offset is 29 once it is applied
-    peer.send(command(b"SET", b"k", b"w"))
+    # the offset counts stream bytes received from FULLRESYNC's 0, so after one command it is that
+    # command's encoded length, taken from the very bytes sent rather than a figure written here
+    streamed = command(b"SET", b"k", b"w")
+    peer.send(streamed)
     drive(f.server, lambda: ask(f.server, f.client, command(b"GET", b"k"), f.fake) == b"$1\r\nw\r\n",
           "the streamed SET to be applied", f.fake)
     fields = info_replication(f.server, f.client, f.fake)
@@ -238,7 +240,7 @@ def _s3_hello_and_info(stack, caplog, monkeypatch, capsys):
     assert fields[b"master_port"] == b"%d" % f.fake.port, fields
     assert fields[b"master_link_status"] == b"up", fields
     assert fields[b"master_sync_in_progress"] == b"0", fields
-    assert fields[b"slave_repl_offset"] == b"29", fields
+    assert fields[b"slave_repl_offset"] == b"%d" % len(streamed), fields
     assert fields[b"connected_slaves"] == b"0", fields
     assert int(fields[b"master_last_io_seconds_ago"]) >= 0, fields
 
