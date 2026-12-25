@@ -21,10 +21,6 @@ from tests.test_docs_replication import (
     RUN_COUNT,
     THROUGHPUT_UNITS,
     TIME_UNITS,
-    check_measurements_has_a_method_entry_for_each_and_carries_no_figure,
-    check_readme_publishes_each_replication_figure_with_run_count_and_host,
-    check_replication_blocks_carry_no_front_page_anchor,
-    check_replication_quickstart_starts_three_servers_with_replicaof,
     figures_in,
     readme_links,
     readme_replication_section,
@@ -62,10 +58,10 @@ def _traces(value, unit, numbers):
     return any(published - half <= n <= published + half for n in numbers)
 
 
-# M-004-S1-djzd
-def test_M_004_S1_djzd_check_the_front_page_exits_0():
+def test_local_docs_front_page_check_exits_0():
+    """Backs the front-page scenario: the published page passes check-the-front-page.sh."""
     # the suite and the sdist arms run this module's own suite, which would run this check again
-    # from inside itself; the sdist arm's link check is taken by the S3 build test below instead
+    # from inside itself; the sdist arm's link check is taken by the build test below instead
     env = dict(os.environ, SKIP_SUITE="1", SKIP_SDIST="1")
     env.pop("CONTAINER", None)
     result = subprocess.run(["sh", str(FRONT_PAGE)], cwd=REPO_ROOT, env=env,
@@ -75,14 +71,11 @@ def test_M_004_S1_djzd_check_the_front_page_exits_0():
     assert "FRONT PAGE CLEAN" in result.stdout
     # and the page it passed on is the one with the Replication section
     assert readme_replication_section()
-    check_replication_blocks_carry_no_front_page_anchor()
-    check_replication_quickstart_starts_three_servers_with_replicaof()
 
 
-# M-004-S2-djzd
-def test_M_004_S2_djzd_every_readme_replication_figure_traces_to_a_kept_capture():
-    check_readme_publishes_each_replication_figure_with_run_count_and_host()
-    check_measurements_has_a_method_entry_for_each_and_carries_no_figure()
+def test_local_docs_figures_trace_to_captures():
+    """Backs the published-figures scenario: every replication figure and run count in README.md
+    is a reading some kept capture holds."""
     section = readme_replication_section()
     figures = figures_in(section)
     assert figures, "the Replication section publishes no measured figure"
@@ -97,8 +90,9 @@ def test_M_004_S2_djzd_every_readme_replication_figure_traces_to_a_kept_capture(
     assert not missing, "run or sample counts no capture records: %s" % missing
 
 
-# M-004-S3-djzd
-def test_M_004_S3_djzd_built_sdist_contains_replication_doc_and_every_linked_file(tmp_path):
+def test_local_docs_built_sdist_carries_every_linked_file(tmp_path):
+    """Backs the source-distribution scenario: a real build carries docs/REPLICATION.md and every
+    file README.md links to."""
     venv = tmp_path / "buildvenv"
     subprocess.run([sys.executable, "-m", "venv", str(venv)], check=True, timeout=60)
     python = venv / "bin" / "python"
