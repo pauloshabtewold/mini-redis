@@ -111,6 +111,8 @@ _FLAGS_THAT_REACH_THE_SERVER = [
     # a name and not an address: it resolves to the loopback address the default is, so
     # nothing is exposed by the value, and it is not the string the default is spelt as
     (("--host", "localhost"), "host", "localhost"),
+    # 1 MiB and not the 256 MiB default, so a main() that dropped the keyword cannot pass this case
+    (("--follower-buffer-limit", "1048576"), "follower_buffer_limit", 1048576),
 ]
 
 
@@ -175,7 +177,7 @@ _EVERY_NUMERIC_SETTING = [
     "write_buffer_limit", "max_value_size", "max_multibulk", "snapshot_interval",
     "expiry_sweep_interval", "shutdown_drain_timeout", "max_connections",
     "write_buffer_high_water", "write_buffer_low_water", "incomplete_command_timeout",
-    "rate_limit", "rate_limit_window",
+    "rate_limit", "rate_limit_window", "follower_buffer_limit",
 ]
 
 
@@ -536,9 +538,10 @@ def test_every_flag_that_takes_a_value_states_its_default_in_help():
     assert wrong == [], (
         "every flag that takes a value has to say, in --help, what it is if you leave it off, "
         "and name the figure the parser actually uses", wrong)
-    assert checked == 16, (
+    # 17 since --follower-buffer-limit joined the sixteen that came before it
+    assert checked == 17, (
         "the count is pinned so that a flag dropped from the parser cannot leave this test "
-        "passing over fifteen", checked)
+        "passing over sixteen", checked)
 
 
 def test_the_unit_renderings_beside_a_default_are_the_right_unit():
@@ -548,6 +551,7 @@ def test_the_unit_renderings_beside_a_default_are_the_right_unit():
     for option, divisor, unit in (
         ("--write-buffer-limit", 1024 * 1024, "MiB"),
         ("--max-value-size", 1024 * 1024, "MiB"),
+        ("--follower-buffer-limit", 1024 * 1024, "MiB"),
         ("--write-buffer-high-water", 1024, "KiB"),
         ("--write-buffer-low-water", 1024, "KiB"),
     ):
@@ -556,3 +560,26 @@ def test_the_unit_renderings_beside_a_default_are_the_right_unit():
         assert clause in " ".join(action.help.split()), (
             "the figure and its rendering have to be one clause derived from one constant",
             option, clause, action.help)
+
+
+# M-001-S9-djzd
+def test_M_001_S9_djzd_a_negative_follower_buffer_limit_is_refused_at_both_doors_and_the_default_is_256_mib(
+        capsys):
+    with pytest.raises(SystemExit) as exit_info:
+        build_arg_parser().parse_args(["--follower-buffer-limit", "-1"])
+    assert exit_info.value.code == 2, exit_info.value.code
+    # the shared numeric refusal and not argparse's "unrecognized arguments", which also exits 2
+    message = capsys.readouterr().err
+    assert "--follower-buffer-limit" in message and "cannot be negative" in message, message
+    with pytest.raises(ValueError) as refusal:
+        Server(0, follower_buffer_limit=-1)
+    assert "follower_buffer_limit" in str(refusal.value), str(refusal.value)
+    # four times --max-value-size's 64 MiB, so one maximum-size write never fills a follower's allowance
+    default = build_arg_parser().parse_args([]).follower_buffer_limit
+    assert default == 268435456, default
+    assert default == 4 * server_mod.DEFAULT_MAX_VALUE_SIZE == 4 * 67108864
+    server = Server(0)
+    try:
+        assert server.follower_buffer_limit == 268435456
+    finally:
+        server._loop.close()

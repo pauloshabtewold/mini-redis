@@ -1,5 +1,6 @@
 """The keyspace, the expiry index, and the pending-effects queue."""
 
+import enum
 import random
 import time
 from collections import deque
@@ -38,6 +39,17 @@ class WrongTypeError(Exception):
     message = b"WRONGTYPE Operation against a key holding the wrong kind of value"
 
 
+class ExpiryMode(enum.StrEnum):
+    """Who decides that a key past its deadline is gone.
+
+    Stub signature for the M-001 tests; the implementer replaces this body.
+    """
+
+    EXPIRE = "expire"
+    HIDE = "hide"
+    IGNORE = "ignore"
+
+
 class Store:
     def __init__(self) -> None:
         self._data: dict[bytes, object] = {}
@@ -52,6 +64,9 @@ class Store:
         # wall clock, not monotonic: PEXPIREAT is Unix ms by protocol, and a monotonic offset from
         # a per-process epoch means nothing after a restart. a method, so a test can freeze one
         return int(time.time() * 1000)
+
+    def has_passed(self, deadline: int | None) -> bool:
+        raise NotImplementedError("M-001 stub: Store.has_passed")
 
     def _has_passed(self, deadline: int | None, now: int) -> bool:
         # one predicate for four call sites, so the polarity and the None case cannot drift: a
