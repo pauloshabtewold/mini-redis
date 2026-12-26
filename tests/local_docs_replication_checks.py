@@ -10,12 +10,13 @@ under ~/code/cos/proofs/cli_10753-mini-redis-replication/. Run it by path from a
 
 import os
 import pathlib
-import re
 import subprocess
 import sys
 import tarfile
+from decimal import Decimal
 
 from tests.test_docs_replication import (
+    FIGURE,
     README,
     REPO_ROOT,
     RUN_COUNT,
@@ -28,34 +29,50 @@ from tests.test_docs_replication import (
 
 FRONT_PAGE = REPO_ROOT / "scripts" / "check-the-front-page.sh"
 CAPTURES = pathlib.Path.home() / "code" / "cos" / "proofs" / "cli_10753-mini-redis-replication"
-NUMBER = re.compile(r"-?\d+(?:\.\d+)?(?:[eE][-+]?\d+)?")
-# a capture's raw reading may be in seconds, milliseconds, microseconds or nanoseconds
-CAPTURE_TIME_SCALES = (1.0, 1e-3, 1e-6, 1e-9)
 
 
-def _capture_numbers():
+def _capture_texts():
+    """The text of every file the runs themselves wrote. The proof report (*.md) and the decision
+    sheet are left out: a session wrote them and they quote the docs' figures back, so a figure
+    they carry is a restatement, not a recording."""
     assert CAPTURES.is_dir(), "no capture directory at %s" % CAPTURES
-    numbers = []
+    texts = []
     for path in sorted(CAPTURES.rglob("*")):
-        if path.is_file():
+        if path.is_file() and path.suffix != ".md" and not path.name.startswith("decision-sheet"):
             with open(path, encoding="utf-8", errors="replace") as handle:
-                numbers.extend(float(token) for token in NUMBER.findall(handle.read()))
-    assert numbers, "the capture directory %s holds no reading at all" % CAPTURES
-    return numbers
+                texts.append(handle.read())
+    assert texts, "the capture directory %s holds no capture at all" % CAPTURES
+    return texts
 
 
-def _traces(value, unit, numbers):
-    """Whether some capture reading, rounded to the published precision in the published unit,
-    is the published figure."""
-    decimals = len(value.split(".", 1)[1]) if "." in value else 0
-    published = float(value.replace(",", ""))
-    half = 0.5 * 10 ** -decimals
+def _exact(value, unit):
+    """A figure as a unit-free exact quantity: seconds for a time, per second for a throughput.
+    Decimal, not float, so 0.072752167 s and 72752167 ns are one quantity and nothing is rounded."""
+    amount = Decimal(value.replace(",", ""))
     if unit in TIME_UNITS:
-        to_seconds = TIME_UNITS[unit]
-        low, high = (published - half) * to_seconds, (published + half) * to_seconds
-        return any(low <= n * scale <= high for n in numbers for scale in CAPTURE_TIME_SCALES)
+        return ("seconds", amount * Decimal(str(TIME_UNITS[unit])))
     assert unit in THROUGHPUT_UNITS, unit
-    return any(published - half <= n <= published + half for n in numbers)
+    return ("per second", amount)
+
+
+def _recorded_figures(texts):
+    """Every value-with-unit figure the captures print, matched with the same pattern the docs'
+    figures are read with, so a bare number (a port, a pid, a timestamp) is never a recording."""
+    recorded = {_exact(m.group(1), m.group(2)) for text in texts for m in FIGURE.finditer(text)}
+    assert recorded, "the captures under %s record no figure with a unit" % CAPTURES
+    return recorded
+
+
+def _recorded_counts(texts):
+    """Every run or sample count the captures print as one ("3 runs", "n=10000")."""
+    return {int((m.group(1) or m.group(2)).replace(",", ""))
+            for text in texts for m in RUN_COUNT.finditer(text)}
+
+
+def _traces(value, unit, recorded):
+    """Whether a capture records exactly the published figure: same quantity, no rounding window,
+    no guessed unit scale."""
+    return _exact(value, unit) in recorded
 
 
 def test_local_docs_front_page_check_exits_0():
@@ -79,14 +96,15 @@ def test_local_docs_figures_trace_to_captures():
     section = readme_replication_section()
     figures = figures_in(section)
     assert figures, "the Replication section publishes no measured figure"
-    numbers = _capture_numbers()
-    untraced = [(value, unit) for value, unit in figures if not _traces(value, unit, numbers)]
+    texts = _capture_texts()
+    recorded = _recorded_figures(texts)
+    untraced = [(value, unit) for value, unit in figures if not _traces(value, unit, recorded)]
     assert not untraced, (
         "README.md publishes replication figures no capture under %s holds: %s"
         % (CAPTURES, untraced))
     counts = {int((m.group(1) or m.group(2)).replace(",", "")) for m in RUN_COUNT.finditer(section)}
     assert counts, "the Replication section publishes no run or sample count"
-    missing = sorted(c for c in counts if float(c) not in numbers)
+    missing = sorted(counts - _recorded_counts(texts))
     assert not missing, "run or sample counts no capture records: %s" % missing
 
 
@@ -110,3 +128,19 @@ def test_local_docs_built_sdist_carries_every_linked_file(tmp_path):
     links = readme_links(README.read_text())
     missing = sorted({t for t in links if t.rstrip("/") not in members})
     assert not missing, "the sdist is missing files README.md links to: %s" % missing
+
+
+def test_local_docs_trace_rejects_invented_figures():
+    """The trace is only worth something if it can fail: figures and run counts no capture
+    records must not trace, while every figure and count README.md publishes today must."""
+    texts = _capture_texts()
+    recorded = _recorded_figures(texts)
+    for value, unit in (("4.1", "s"), ("120.0", "s"), ("61000", "ns")):
+        assert not _traces(value, unit, recorded), "invented figure %s %s traced" % (value, unit)
+    counts = _recorded_counts(texts)
+    assert 7 not in counts, "invented run count 7 traced"
+    section = readme_replication_section()
+    for value, unit in figures_in(section):
+        assert _traces(value, unit, recorded), "published figure %s %s no longer traces" % (value, unit)
+    published = {int((m.group(1) or m.group(2)).replace(",", "")) for m in RUN_COUNT.finditer(section)}
+    assert published <= counts, "published run counts no longer trace: %s" % sorted(published - counts)
