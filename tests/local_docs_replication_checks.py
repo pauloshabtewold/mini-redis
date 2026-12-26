@@ -10,6 +10,7 @@ under ~/code/cos/proofs/cli_10753-mini-redis-replication/. Run it by path from a
 
 import os
 import pathlib
+import re
 import subprocess
 import sys
 import tarfile
@@ -29,19 +30,25 @@ from tests.test_docs_replication import (
 
 FRONT_PAGE = REPO_ROOT / "scripts" / "check-the-front-page.sh"
 CAPTURES = pathlib.Path.home() / "code" / "cos" / "proofs" / "cli_10753-mini-redis-replication"
+# the files the runs themselves print: the bench and live-run stdout, the bench's capture.json and
+# each redis-benchmark reading. Named in, not skipped out, because the same directory also holds
+# what sessions wrote about the runs (reports, decision sheets, row builders, case scripts) and
+# those quote the docs' figures back; the *.published.* copies are redactions of these files.
+RUN_OUTPUT = re.compile(
+    r"(?:bench-\d{8}T\d{6}Z\.)?stdout\.txt|capture\.json"
+    r"|replication-live-run-\d{8}T\d{6}Z\.txt|redis-benchmark-\d{2}-f\d+-P\d+\.txt")
 
 
 def _capture_texts():
-    """The text of every file the runs themselves wrote. The proof report (*.md) and the decision
-    sheet are left out: a session wrote them and they quote the docs' figures back, so a figure
-    they carry is a restatement, not a recording."""
+    """The text of every run-output file RUN_OUTPUT names, so a figure only a session-written file
+    carries never counts as a recording."""
     assert CAPTURES.is_dir(), "no capture directory at %s" % CAPTURES
     texts = []
     for path in sorted(CAPTURES.rglob("*")):
-        if path.is_file() and path.suffix != ".md" and not path.name.startswith("decision-sheet"):
+        if path.is_file() and RUN_OUTPUT.fullmatch(path.name):
             with open(path, encoding="utf-8", errors="replace") as handle:
                 texts.append(handle.read())
-    assert texts, "the capture directory %s holds no capture at all" % CAPTURES
+    assert texts, "the capture directory %s holds no run output at all" % CAPTURES
     return texts
 
 
