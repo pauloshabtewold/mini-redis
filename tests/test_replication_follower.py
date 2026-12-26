@@ -370,6 +370,25 @@ def test_M_002_S7_djzd_a_bad_snapshot_is_never_installed_and_a_failing_stream_co
     _S7_CASES[case](stack, caplog, monkeypatch, capsys)
 
 
+# --- a full sync replaces what the follower held, it does not merge into it --------------------
+
+
+def test_M_002_a_full_sync_drops_every_key_the_follower_held_that_the_leader_does_not(stack):
+    f = Follower(stack)
+    # what a follower restarted from its own snapshot holds: one key the leader never had and one
+    # the leader has since changed, so a merge would leave the first behind and pass on the second
+    f.server._store.write(b"stale", b"gone", keep_ttl=False)
+    f.server._store.write(b"k", b"old", keep_ttl=False)
+    f.server._start_replication(f.own_port)
+    full_sync(f.server, f.fake, f.client, f.own_port, snapshot_of((b"k", b"new"), (b"leader-only", b"x")))
+
+    assert [item[:3] for item in store_items(f.server)] == [
+        (b"k", b"string", b"new"), (b"leader-only", b"string", b"x")], store_items(f.server)
+    assert ask(f.server, f.client, command(b"GET", b"stale"), f.fake) == b"$-1\r\n"
+    assert ask(f.server, f.client, command(b"GET", b"k"), f.fake) == b"$3\r\nnew\r\n"
+    assert ask(f.server, f.client, command(b"DBSIZE"), f.fake) == b":2\r\n"
+
+
 # --- M-002-S8: a bad --replicaof, an unresolvable host, a connect that raises -----------------
 
 
