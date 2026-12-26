@@ -104,12 +104,17 @@ def test_a_host_label_the_resolver_cannot_encode_backs_off_like_an_unresolvable_
 
 def test_a_refused_connect_is_reported_as_a_failed_connect(stack, caplog, monkeypatch):
     caplog.set_level(logging.WARNING)
+    # the follower first, so its own listener already holds a port when the closed one is picked: picked
+    # before it, the port was free for that listener to take, and on CI it did, so the follower dialled
+    # itself and was answered "unknown command 'REPLCONF'"
+    f = Follower(stack, replicaof="127.0.0.1:1")
     closed = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     closed.bind(("127.0.0.1", 0))
     port = closed.getsockname()[1]
     # bound and closed without listen, so a connect to it is refused
     closed.close()
-    f = Follower(stack, replicaof="127.0.0.1:%d" % port)
+    assert port != f.own_port
+    f.server._leader_link.port = port
     f.server._start_replication(f.own_port)
 
     def warnings():
