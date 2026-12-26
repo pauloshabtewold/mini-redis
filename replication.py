@@ -46,6 +46,12 @@ ACK_INTERVAL_SECONDS = 1
 HEARTBEAT_INTERVAL_SECONDS = 1
 # ten heartbeats per timeout, so a loaded loop that misses a few is not mistaken for a dead peer
 LINK_TIMEOUT_SECONDS = 10
+# a follower cannot ACK while it decodes the snapshot, and decode time grows with the keyspace: the
+# README's figures are 64 to 78 ms to encode and 83 to 94 ms to read back 100,000 keys, and no larger
+# keyspace is measured. so a follower that has not yet ACKed after its transfer gets this many link
+# timeouts, a minute at the default: far past those figures, and still finite so a follower that died
+# mid-sync gives its slot back
+SYNC_TIMEOUT_FACTOR = 6
 # doubling from the first to the cap, reset by a completed sync: the 2 s cap keeps catch-up after a
 # leader restart short and measurable, and the first connect after startup does not wait at all
 RECONNECT_BACKOFF_FIRST_SECONDS = 0.1
@@ -207,9 +213,13 @@ class FollowerSet:
         return True
 
     def stale(self, now: float) -> list[Connection]:
-        # the module constant read at call time, so a test that monkeypatches it is obeyed
+        # the module constants read at call time, so a test that monkeypatches them is obeyed
         return [conn for conn in self._followers
-                if now - _state_of(conn).last_ack_at > LINK_TIMEOUT_SECONDS]
+                if now - _state_of(conn).last_ack_at > _ack_timeout(_state_of(conn))]
+
+    def ack_timeout(self, conn: Connection) -> float:
+        # the limit stale() holds this follower to now, for the line that reports a drop
+        return _ack_timeout(_state_of(conn))
 
     def is_syncing(self, conn: Connection) -> bool:
         # true while snapshot bytes are still in the buffer, and until an ACK arrives after the last
@@ -243,6 +253,13 @@ def _state_of(conn: Connection) -> FollowerState:
     if state is None:
         raise RuntimeError("follower connection %d has no replication state" % conn.id)
     return state
+
+
+def _ack_timeout(state: FollowerState) -> float:
+    # until an ACK after the transfer, the silence may be the follower's decode and not a dead peer
+    if state.acked:
+        return LINK_TIMEOUT_SECONDS
+    return LINK_TIMEOUT_SECONDS * SYNC_TIMEOUT_FACTOR
 
 
 def _non_negative_int(field: bytes) -> int | None:
@@ -322,9 +339,11 @@ class LeaderLink:
         self._next_attempt_at = now + self._backoff
         try:
             addresses = socket.getaddrinfo(self.host, self.port, socket.AF_INET, socket.SOCK_STREAM)
-        except socket.gaierror as exc:
+        except (socket.gaierror, UnicodeError) as exc:
             # an OSError subclass caught on its own: a name that does not resolve yet is the leader's
-            # container not being up, a routine link failure and not a fault in this server
+            # container not being up, a routine link failure and not a fault in this server. the
+            # UnicodeError is the idna encode refusing a label over 63 characters, a name that can
+            # never resolve, so it waits the backoff like one
             self.link_lost(now, "cannot resolve %s: %s" % (self.host, exc))
             return
         try:
@@ -374,6 +393,10 @@ class LeaderLink:
         self._flush(now)
 
     def on_readable(self, conn: Connection) -> None:
+        if self.state is LinkState.CONNECTING:
+            # the loop dispatches READ before WRITE, and a refused connect is reported as both: the
+            # writable path reads SO_ERROR, so the failure is named for what it is and not as a close
+            return self.on_writable(conn)
         now = time.monotonic()
         before = len(conn.read_buffer)
         if not conn.receive():
@@ -450,6 +473,10 @@ class LeaderLink:
             return False
         store.expiry_mode = ExpiryMode.HIDE
         self._install_store(store)
+        # the decode ran on the loop, so any PING the leader sent meanwhile is still unread: the clock
+        # is taken again after the install, or the next tick reads the decode's length as leader silence
+        now = time.monotonic()
+        self._last_io_at = now
         self.state = LinkState.STREAM
         # a completed sync ends the down episode, so the next failure is reported in full again
         self._failures = 0

@@ -186,7 +186,8 @@ quantity already held against a ceiling it may legally reach, and the cap asks w
 is room for one more.
 
 **Refusals are bounded by count.** The first of an episode is a warning, the rest are debug,
-and a short line is written once per hundred so a run that never ends still leaves a trace.
+and a short line is written once per thousand (`REFUSALS_PER_LINE`) so a run that never ends
+still leaves a trace.
 A client retrying in a loop is refused as fast as it can connect, and logging writes to
 standard error with a blocking write on the only thread here. A close cannot end an episode:
 a freed slot is what a retrier is waiting for, so with slots turning over one comes between
@@ -306,7 +307,9 @@ keep it attached. A follower is exempt from both and capped by `--follower-buffe
 instead, counted over stream bytes only and judged after a flush attempt, so the figure is
 what the kernel refused rather than what was queued an instant ago. Every place that queues
 stream bytes flushes each follower right away, which is what bounds a dead peer that never
-turns writable. A follower that stops sending `ACK`s is dropped after ten seconds. At most
+turns writable. A follower that stops sending `ACK`s is dropped after ten seconds, or after a
+minute (`SYNC_TIMEOUT_FACTOR` link timeouts) while it has not acknowledged its snapshot, since
+it cannot send one while it decodes. At most
 `MAX_FOLLOWERS`, 8, are attached at once, so the leader holds at most eight snapshot copies,
 plus up to `--follower-buffer-limit` of stream each while that limit is set; the next `PSYNC`
 is refused before any encode and the connection stays a client.
