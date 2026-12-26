@@ -87,7 +87,9 @@ DEFAULT_RATE_LIMIT = 0
 DEFAULT_RATE_LIMIT_WINDOW_SECONDS = 1
 # the most unsent replication stream one follower may hold before it is dropped to full-resync, 0
 # removing the cap. 256 MiB is Redis's replica hard limit and four times the largest legal value, so
-# no single write can trip it alone, which a 64 MiB cap would on one SET at --max-value-size
+# one SET at --max-value-size cannot trip it, which it would under a 64 MiB cap. one RPUSH or LPUSH
+# can: a push streams as sent and may carry up to --max-multibulk values, so a single legal write can
+# pass the cap and drop a follower to full-resync
 DEFAULT_FOLLOWER_BUFFER_LIMIT = 256 * 1024 * 1024
 # the reference's own numbers, read off 7.2.7's expire.c:109-111: 20 keys a pass and a 1 ms budget
 # its 25 per cent is not reused -- SWEEP_RELOOP_THRESHOLD below is a share of the sample, not of a tick
@@ -611,8 +613,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="drop a follower whose unsent replication stream exceeds BYTES once the kernel has "
              "taken what it will; the follower reconnects and full-resyncs. the snapshot a full "
              "sync sends is not counted, and a follower is exempt from --write-buffer-limit and "
-             "the water marks, which would close or pause it on a large snapshot. two stalled "
-             "followers can hold twice BYTES of this server's memory. 0 means no limit, and "
+             "the water marks, which would close or pause it on a large snapshot. with the "
+             f"{replication.MAX_FOLLOWERS} followers a leader takes, stalled followers can hold "
+             f"{replication.MAX_FOLLOWERS} snapshots plus {replication.MAX_FOLLOWERS} times BYTES "
+             "of this server's memory, and each follower is judged after the batch of writes that "
+             "carries it past BYTES is already queued. 0 means no limit, and "
              f"nothing is dropped for it; the default is {DEFAULT_FOLLOWER_BUFFER_LIMIT}"
              f" ({DEFAULT_FOLLOWER_BUFFER_LIMIT // (1024 * 1024)} MiB)",
     )
@@ -671,6 +676,17 @@ def build_arg_parser() -> argparse.ArgumentParser:
              f"either way. the default is {DEFAULT_LOG_LEVEL}",
     )
     return parser
+
+
+class _RefusalEpisode:
+    """One run of refusals bounded by REFUSALS_PER_LINE and REFUSAL_EPISODE_GAP_SECONDS."""
+
+    __slots__ = ("count", "last_at")
+
+    def __init__(self) -> None:
+        # refusals so far, counting the one reported, and when the last came
+        self.count = 0
+        self.last_at: float | None = None
 
 
 class Server:
@@ -792,9 +808,11 @@ class Server:
         self._total_connections_received = 0
         self._total_commands_processed = 0
         # refusals in this episode, counting the one reported, and when the last came: a gap longer than
-        # REFUSAL_EPISODE_GAP_SECONDS starts the count again
-        self._cap_refusals = 0
-        self._last_refusal_at: float | None = None
+        # REFUSAL_EPISODE_GAP_SECONDS starts the count again. connection refusals and a full descriptor
+        # table share one episode; PSYNC refusals keep their own, so a client re-sending PSYNC to a full
+        # leader inside every gap cannot hold the connection episode open and mute its first WARNING
+        self._capacity_episode = _RefusalEpisode()
+        self._follower_episode = _RefusalEpisode()
         # inbound bytes a stop threw away undispatched, in five shapes: a read buffer, what a half-received
         # command parsed off it, the drain's reads, an unread receive queue, and the accept backlog
         self._discarded_request_bytes = 0
@@ -943,8 +961,9 @@ class Server:
                   "come for %d seconds"
                   % (exc, REFUSALS_PER_LINE, REFUSAL_EPISODE_GAP_SECONDS),
             repeat="%d connections refused so far, the most recent because the descriptor "
-                   "table is full" % (self._cap_refusals + 1,),
-            quiet="could not accept a connection: the descriptor table is full")
+                   "table is full" % (self._capacity_episode.count + 1,),
+            quiet="could not accept a connection: the descriptor table is full",
+            episode=self._capacity_episode)
 
     def _log_refusal(self, addr: tuple[str, int]) -> None:
         # bounded by count: a full report for the first, one short line per REFUSALS_PER_LINE, DEBUG for the
@@ -957,21 +976,23 @@ class Server:
                      REFUSAL_EPISODE_GAP_SECONDS),
             # no address: this line says the refusals are still going, and the first one named who
             repeat="%d connections refused so far at the --max-connections limit of %d"
-                   % (self._cap_refusals + 1, self.max_connections),
-            quiet="refusing %s: at the --max-connections limit" % (addr,))
+                   % (self._capacity_episode.count + 1, self.max_connections),
+            quiet="refusing %s: at the --max-connections limit" % (addr,),
+            episode=self._capacity_episode)
 
-    def _log_capacity_refusal(self, first: str, repeat: str, quiet: str) -> None:
-        # the counting half, shared with _log_exhaustion so two kinds of refusal cannot warn once per arrival
-        # by taking turns: one episode, one counter, one gap, and each caller's own message
+    def _log_capacity_refusal(
+            self, first: str, repeat: str, quiet: str, episode: "_RefusalEpisode") -> None:
+        # the counting half. _log_refusal and _log_exhaustion pass the same episode, so those two kinds of
+        # refusal cannot warn once per arrival by taking turns: one counter, one gap, each caller's message
         now = time.monotonic()
-        if (self._last_refusal_at is not None
-                and now - self._last_refusal_at > REFUSAL_EPISODE_GAP_SECONDS):
-            self._cap_refusals = 0
-        self._last_refusal_at = now
-        self._cap_refusals += 1
-        if self._cap_refusals == 1:
+        if (episode.last_at is not None
+                and now - episode.last_at > REFUSAL_EPISODE_GAP_SECONDS):
+            episode.count = 0
+        episode.last_at = now
+        episode.count += 1
+        if episode.count == 1:
             logger.warning("%s", first)
-        elif self._cap_refusals % REFUSALS_PER_LINE == 0:
+        elif episode.count % REFUSALS_PER_LINE == 0:
             logger.warning("%s", repeat)
         else:
             logger.debug("%s", quiet)
@@ -1128,11 +1149,13 @@ class Server:
                 intercepted = self._intercept_replication(conn, argv)
                 if intercepted is _STOP_BATCH:
                     return
+                # an arm of the chain and not a continue, so an intercepted reply reaches the size check below
+                # too: with a continue, 200 pipelined PSYNC refusals queued 8,400 bytes against a 100-byte limit
                 if intercepted:
-                    continue
+                    pass
                 # inside the per-command loop, like --write-buffer-limit: one recv carries a batch, so a
                 # per-event check would charge thousands of pipelined commands one unit
-                if not self._rate_limit_permits(conn):
+                elif not self._rate_limit_permits(conn):
                     # queued and fallen THROUGH to the size check, never continued past it: a refused flood is
                     # bytes too, and with a continue the peak went 283,953 past a 100-byte limit
                     conn.queue(resp.encode_error(_RATE_LIMITED))
@@ -1187,9 +1210,19 @@ class Server:
         if name == b"PSYNC":
             if self._followers.full:
                 # refused before the encode, so a refusal costs no snapshot; the connection stays a client
-                # and nothing streams to it, so a command pipelined behind the error is answered as usual
-                logger.warning("refusing follower %s: %d followers already attached",
-                               conn.addr, replication.MAX_FOLLOWERS)
+                # and nothing streams to it, so a command pipelined behind the error is answered as usual.
+                # bounded like a connection refusal, in an episode of its own: any client may send PSYNC,
+                # thousands to one recv
+                self._log_capacity_refusal(
+                    first="refusing follower %s: %d followers already attached; further refusals are "
+                          "logged at DEBUG, with a count every %d, until none has come for %d seconds"
+                          % (conn.addr, replication.MAX_FOLLOWERS, REFUSALS_PER_LINE,
+                             REFUSAL_EPISODE_GAP_SECONDS),
+                    repeat="%d followers refused so far with %d already attached"
+                           % (self._follower_episode.count + 1, replication.MAX_FOLLOWERS),
+                    quiet="refusing follower %s: %d followers already attached"
+                          % (conn.addr, replication.MAX_FOLLOWERS),
+                    episode=self._follower_episode)
                 conn.queue(resp.encode_error(_MAX_FOLLOWERS_REACHED % replication.MAX_FOLLOWERS))
                 return True
             self._attach_follower(conn)
@@ -1399,9 +1432,13 @@ class Server:
 
     def _close_stale_followers(self) -> None:
         for conn in self._followers.stale(time.monotonic()):
+            # the limit this follower was held to: one still loading its snapshot gets
+            # SYNC_TIMEOUT_FACTOR link timeouts, so the line names which applied
             logger.warning(
-                "dropping follower %s: no ACK for more than %d seconds", conn.addr,
-                replication.LINK_TIMEOUT_SECONDS)
+                "dropping follower %s: no ACK for more than %d seconds%s", conn.addr,
+                self._followers.ack_timeout(conn),
+                "" if self._followers.ack_timeout(conn) == replication.LINK_TIMEOUT_SECONDS
+                else " while it had not acknowledged its snapshot")
             # _abandon and not _close, as the stalled-command sweep does: one close that raises would
             # leave every follower behind it attached
             self._abandon(conn)

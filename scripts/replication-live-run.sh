@@ -4,16 +4,17 @@
 # on all three at the end.
 #
 # What it does. Builds the image once, through the leader service, and starts
-# docker-compose.replication.yml without building again, waits for each server's
-# `listening on` line and for both followers' links, then writes n = 0..19999 against the leader,
-# the operation chosen by n mod 4: SET k:n, INCR counter, RPUSH list:(n mod 100), and
-# EXPIRE k:(n-3) 3600, which always names the key SET three writes earlier, so every EXPIRE lands
-# and 5000 keys carry a TTL. follower2 is killed after write 5000 and started after write
-# FOLLOWER2_START_AFTER (default 10000); every write after that start is paced 8 ms apart, so the
-# rest take at least 80 s and follower2 has to full-resync while writes continue. The writer reads
-# follower2's INFO every 100 paced writes and records the write number and time at which its link
-# comes up. After the last write it reads the leader's master_repl_offset once and waits up to
-# 60 s for each follower's slave_repl_offset to reach it, then compares the three servers.
+# docker-compose.replication.yml without building again, waits for each server's `listening on` line
+# and for both followers' links, then writes n = 0..19999 against the leader, the operation chosen
+# by n mod 4: SET k:n, INCR counter, RPUSH list:(n mod 100), and EXPIRE k:(n-3) 3600, which always
+# names the key SET three writes earlier, so every EXPIRE lands and 5000 keys carry a TTL. follower2
+# is killed after write 5000 and started after write FOLLOWER2_START_AFTER (default 10000); every
+# write after that start is paced 8 ms apart, so the rest take at least 80 s and follower2 has to
+# full-resync while writes continue. The writer reads follower2's INFO every 100 paced writes and
+# records the write number and time of the first read that finds its link up, so the link came up at
+# most 100 writes before that. After the last write it reads the leader's master_repl_offset once
+# and waits up to 60 s for each follower's slave_repl_offset to reach it, then compares the three
+# servers.
 #
 # What passing means: equal sha256 digests over each server's sorted key, type, value and has-TTL
 # lines, a has-TTL count of 5000 on each, equal DBSIZE, and follower2 up before the last write.
